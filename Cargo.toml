@@ -1,0 +1,13 @@
+[package]
+name = "evoke-obd"
+version = "0.1.0"
+edition = "2024"
+description = "Talk to your car over OBD-II through ELM327/STN-compatible adapters"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+# default-features off: skips libudev on Linux (easier static builds); enumeration falls back to sysfs.
+serialport = { version = "4.10.1", default-features = false }
+thiserror = "2.0.21"

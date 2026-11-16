@@ -1,0 +1,21 @@
+# SYNTHETIC transcript: hand-written from the ELM327 datasheet, NOT captured from hardware.
+# Plain ELM327 (no STN), so STI answers "?".
+# Add real recordings with: evoke-obd info --port <port> --record tests/fixtures/<name>.txt
+> ATZ
+< ATZ\r\r\rELM327 v1.4b\r\r
+> ATE0
+< ATE0\rOK\r\r
+> ATL0
+< OK\r\r
+> ATS1
+< OK\r\r
+> ATH0
+< OK\r\r
+> ATI
+< ELM327 v1.4b\r\r
+> STI
+< ?\r\r
+> ATRV
+< 12.6V\r\r
+> ATDP
+< AUTO\r\r

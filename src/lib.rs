@@ -1,0 +1,10 @@
+//! evoke-obd: talk to a vehicle over OBD-II through an ELM327-compatible adapter.
+//!
+//! Layering (each layer only knows about the one below it):
+//! - [`transport`]: moves bytes. Real serial port, or a replayed [`transcript`].
+//! - [`adapter`]: speaks the ELM327 AT command set (plus STN `ST` extensions) over a transport.
+//! - (later) `obd`: OBD-II modes / PIDs / DTCs on top of the adapter.
+
+pub mod adapter;
+pub mod transcript;
+pub mod transport;

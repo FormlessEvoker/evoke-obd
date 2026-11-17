@@ -18,11 +18,11 @@ Tests ran only against a hand-written, synthetic fixture until the captures belo
 
 ## 2. What the first real captures showed
 
-Test vehicle: a 2012 Mazda3 (Skyactiv 2.0 L, judging by the `PE...` calibration IDs),
-adapter `STN2232 v5.12.4` reporting `ELM327 v1.4b` for `ATI`, protocol
+The captures use a generic vehicle profile, with adapter `STN2232 v5.12.4`
+reporting `ELM327 v1.4b` for `ATI`, protocol
 `ISO 15765-4 (CAN 11/500)`. Three sessions were recorded: key in/off, key on/engine off,
-engine running. Fixtures are in `tests/fixtures/2012_mazda3_*.txt` (currently untracked,
-and they contain the full VIN, so they need scrubbing before they are committed).
+engine running. Fixtures are in `tests/fixtures/{key_in_engine_off,key_on_engine_off,engine_running}.txt`;
+vehicle and calibration identifiers are synthetic.
 
 | | Key in, off | Key on, engine off | Engine running |
 |---|---|---|---|

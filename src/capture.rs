@@ -10,6 +10,9 @@ use std::str::FromStr;
 
 use jiff::ZonedDateTime;
 
+use crate::adapter::{AdapterInfo, CommandError, Elm, Response};
+use crate::transport::Transport;
+
 /// Bumped when the header fields or the command plan change shape.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -263,6 +266,105 @@ pub const PLAN: &[Section] = &[
     },
 ];
 
+/// Progress reported by [`run`] as it goes.
+#[derive(Debug)]
+pub enum Event<'a> {
+    Section(&'a str),
+    Sent {
+        command: &'a str,
+        response: &'a Response,
+    },
+    /// The adapter gave no prompt in time. Nothing is recorded for the command except a
+    /// `# timeout:` comment, and the capture continues.
+    Timeout {
+        command: &'a str,
+        partial: &'a str,
+    },
+}
+
+/// What a completed capture saw.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub adapter: Option<AdapterInfo>,
+    /// Commands that got a response (including `NO DATA`, `?` and adapter errors).
+    pub answered: usize,
+    pub timeouts: Vec<String>,
+    /// CAN IDs of the ECUs that answered the headers-on `0100`, in arrival order.
+    pub responders: Vec<String>,
+}
+
+/// Run `init()` and then every command in [`PLAN`], annotating the transcript with
+/// section markers, the adapter identity and any timeouts.
+///
+/// Adapter replies such as `NO DATA` or `UNABLE TO CONNECT` are data, not failures.
+/// Timeouts are noted and skipped. `init()` failing, or an I/O error, ends the capture
+/// with `Err`; whatever was recorded until then stays in the transcript.
+pub fn run<T: Transport>(
+    elm: &mut Elm<T>,
+    mut on_event: impl FnMut(Event),
+) -> Result<Summary, CommandError> {
+    let mut summary = Summary::default();
+
+    on_event(Event::Section("init"));
+    elm.annotate("--- init ---")?;
+    elm.init()?;
+
+    for section in PLAN {
+        on_event(Event::Section(section.title));
+        elm.annotate(&format!("--- {} ---", section.title))?;
+        let mut elm_id = None;
+        let mut stn_id = None;
+        for &command in section.commands {
+            let response = match elm.command(command) {
+                Ok(r) => r,
+                Err(CommandError::Timeout { partial, .. }) => {
+                    elm.annotate(&format!("timeout: {command} (partial: {partial:?})"))?;
+                    on_event(Event::Timeout {
+                        command,
+                        partial: &partial,
+                    });
+                    summary.timeouts.push(command.to_string());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            summary.answered += 1;
+            if let Response::Text(lines) = &response {
+                match command {
+                    "ATI" => elm_id = lines.first().cloned(),
+                    "STI" => stn_id = lines.first().cloned(),
+                    "0100" if summary.responders.is_empty() => {
+                        summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
+                    }
+                    _ => {}
+                }
+            }
+            on_event(Event::Sent {
+                command,
+                response: &response,
+            });
+        }
+        if let Some(elm_id) = elm_id {
+            elm.annotate(&format!(
+                "adapter: {elm_id} / {}",
+                stn_id.as_deref().unwrap_or("not STN")
+            ))?;
+            summary.adapter = Some(AdapterInfo { elm_id, stn_id });
+        }
+    }
+    Ok(summary)
+}
+
+/// The header of a headers-on `41 00` line: `7E8 06 41 00 ...` gives `7E8`, a 29-bit
+/// `18 DA F1 10 06 41 00 ...` gives `18 DA F1 10`. `None` without a header.
+fn responder(line: &str) -> Option<String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let at = tokens.windows(2).position(|w| w == ["41", "00"])?;
+    // tokens[at - 1] is the frame's length byte.
+    let header = tokens.get(..at.checked_sub(1)?)?;
+    (!header.is_empty()).then(|| header.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +450,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
         assert!(!dir.join(".tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn responder_ids() {
+        assert_eq!(
+            responder("7E8 06 41 00 BE 3F A8 13").as_deref(),
+            Some("7E8")
+        );
+        assert_eq!(
+            responder("18 DA F1 10 06 41 00 BE 3F A8 13").as_deref(),
+            Some("18 DA F1 10")
+        );
+        assert_eq!(responder("41 00 BE 3F A8 13"), None);
+        assert_eq!(responder("7E8 03 41 0D 00"), None);
     }
 
     fn obd_commands() -> impl Iterator<Item = &'static str> {

@@ -1,5 +1,7 @@
+# Ignition: key in, not turned. 11.7 V, one ECU answering.
+# Was misnamed engine_running.txt until 2026-11-17 (see finding 8 in docs/findings-and-roadmap.md).
 > ATZ
-< \r\rELM327 v1.4b\r\r
+< ATZ\r\r\rELM327 v1.4b\r\r
 > ATE0
 < ATE0\rOK\r\r
 > ATL0
@@ -13,34 +15,34 @@
 > STI
 < STN2232 v5.12.4\r\r
 > ATRV
-< 14.2V\r\r
+< 11.7V\r\r
 > ATDP
 < AUTO, ISO 15765-4 (CAN 11/500)\r\r
 > ATSP0
 < OK\r\r
 > 0100
-< SEARCHING...\r41 00 98 1A 80 13 \r41 00 FE 3F A8 13 \r\r
+< SEARCHING...\r41 00 98 1A 80 13 \r\r
 > ATDP
 < AUTO, ISO 15765-4 (CAN 11/500)\r\r
 > 0120
-< 41 20 80 01 80 01 \r41 20 A0 07 F0 11 \r\r
+< 41 20 80 01 80 01 \r\r
 > 0140
-< 41 40 FE D0 0C 01 \r41 40 C0 80 00 00 \r\r
+< 41 40 C0 80 00 00 \r\r
 > 0160
-< 41 60 03 00 00 00 \r\r
+< NO DATA\r\r
 > 0101
-< 41 01 00 04 00 00 \r41 01 81 07 E5 00 \r\r
+< 41 01 00 04 00 00 \r\r
 > 03
-< 43 00 \r43 01 03 04 \r\r
+< 43 00 \r\r
 > 07
-< 47 00 \r47 00 \r\r
+< 47 00 \r\r
 > 0902
-< 014 \r0: 49 02 01 54 45 53 \r1: 54 43 41 52 30 30 30 \r2: 30 30 30 30 30 30 31 \r\r
+< NO DATA\r\r
 > 0904
-< 013 \r0: 49 04 01 54 53 31 \r013 \r0: 49 04 01 54 53 32 \r1: 43 41 4C 30 30 30 31 \r1: 43 41 4C 30 30 30 31 \r2: 49 44 30 30 30 30 00 \r2: 49 44 30 30 30 31 00 \r\r
+< 013 \r0: 49 04 01 54 53 32 \r1: 43 41 4C 30 30 30 31 \r2: 49 44 30 30 30 31 00 \r\r
 > 010C
-< 41 0C 0E 04 \r41 0C 0D F9 \r\r
+< 41 0C 0E 0B \r\r
 > 010D
-< 41 0D 00 \r41 0D 00 \r\r
+< 41 0D 00 \r\r
 > 0105
-< 41 05 52 \r41 05 52 \r\r
+< 41 05 52 \r\r

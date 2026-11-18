@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
+jiff = "1.0.0"
 # default-features off: skips libudev on Linux (easier static builds); enumeration falls back to sysfs.
 serialport = { version = "4.10.1", default-features = false }
 thiserror = "2.0.21"

@@ -1,0 +1,375 @@
+//! Recording labelled transcripts from a real vehicle (`evoke-obd capture`).
+//!
+//! The command list is a fixed allowlist ([`PLAN`]): a capture only reads. It never
+//! sends mode `04` (clear DTCs), which also resets readiness monitors.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use jiff::ZonedDateTime;
+
+/// Bumped when the header fields or the command plan change shape.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Ignition state, as declared by the person running the capture (never inferred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ignition {
+    /// Key in, not turned.
+    Off,
+    /// Key on, engine off.
+    On,
+    /// Engine running.
+    Running,
+}
+
+impl Ignition {
+    pub const ALL: [Ignition; 3] = [Ignition::Off, Ignition::On, Ignition::Running];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ignition::Off => "off",
+            Ignition::On => "on",
+            Ignition::Running => "running",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Ignition::Off => "key in, not turned",
+            Ignition::On => "key on, engine off",
+            Ignition::Running => "engine running",
+        }
+    }
+
+    /// What to tell the person before they press Enter.
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Ignition::Off => {
+                "Put the key in the ignition (or the fob in the car) but do not turn it on \
+                 or press start."
+            }
+            Ignition::On => {
+                "Turn the ignition on (dashboard lights up) without starting the engine."
+            }
+            Ignition::Running => {
+                "Start the engine and let it idle, in park with the parking brake on, \
+                 outdoors or with good ventilation."
+            }
+        }
+    }
+}
+
+impl fmt::Display for Ignition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown ignition state {0:?} (expected off, on or running)")]
+pub struct ParseIgnitionError(String);
+
+impl FromStr for Ignition {
+    type Err = ParseIgnitionError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        Ignition::ALL
+            .into_iter()
+            .find(|i| i.as_str().eq_ignore_ascii_case(s))
+            .ok_or_else(|| ParseIgnitionError(s.to_string()))
+    }
+}
+
+/// Make, model and year as entered by the person running the capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vehicle {
+    make: String,
+    model: String,
+    year: u16,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidVehicle {
+    #[error("make {0:?} has no letters or digits")]
+    Make(String),
+    #[error("model {0:?} has no letters or digits")]
+    Model(String),
+}
+
+impl Vehicle {
+    pub fn new(make: &str, model: &str, year: u16) -> Result<Self, InvalidVehicle> {
+        let (make, model) = (make.trim(), model.trim());
+        if slug(make).is_empty() {
+            return Err(InvalidVehicle::Make(make.into()));
+        }
+        if slug(model).is_empty() {
+            return Err(InvalidVehicle::Model(model.into()));
+        }
+        Ok(Self {
+            make: make.into(),
+            model: model.into(),
+            year,
+        })
+    }
+
+    pub fn make(&self) -> &str {
+        &self.make
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn year(&self) -> u16 {
+        self.year
+    }
+
+    /// OBD-II became mandatory for US cars in model year 1996; anything after next
+    /// year is probably a typo. Callers should warn, not reject.
+    pub fn year_is_plausible(&self, current_year: i16) -> bool {
+        (1996..=i32::from(current_year) + 1).contains(&i32::from(self.year))
+    }
+}
+
+/// Lowercase ASCII letters and digits; every run of anything else becomes one `-`.
+pub fn slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Everything recorded in a capture's header.
+#[derive(Debug, Clone)]
+pub struct Metadata {
+    pub vehicle: Vehicle,
+    pub ignition: Ignition,
+    pub started: ZonedDateTime,
+}
+
+impl Metadata {
+    /// `<year>_<make>_<model>_<ignition>_<YYYYMMDD-HHMM>`, without extension.
+    pub fn file_stem(&self) -> String {
+        format!(
+            "{}_{}_{}_{}_{}",
+            self.vehicle.year,
+            slug(&self.vehicle.make),
+            slug(&self.vehicle.model),
+            self.ignition,
+            self.started.strftime("%Y%m%d-%H%M"),
+        )
+    }
+
+    /// Name of the in-progress file, so an interrupted run is obviously incomplete.
+    pub fn temp_name(&self) -> String {
+        format!(".tmp-{}.txt", self.started.strftime("%Y%m%d-%H%M%S"))
+    }
+
+    /// Transcript header, as comment text (one field per line, no `#`).
+    ///
+    /// The date carries the UTC offset but not the time zone name.
+    pub fn header(&self) -> String {
+        format!(
+            "evoke-obd capture (format {FORMAT_VERSION})\n\
+             Vehicle and ignition values were entered by the person running the capture.\n\
+             make: {}\n\
+             model: {}\n\
+             year: {}\n\
+             ignition: {} ({})\n\
+             date: {}\n\
+             tool: evoke-obd {}",
+            self.vehicle.make,
+            self.vehicle.model,
+            self.vehicle.year,
+            self.ignition,
+            self.ignition.description(),
+            self.started.strftime("%Y-%m-%dT%H:%M:%S%:z"),
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+}
+
+/// Give `tmp` its final name `<stem><suffix>.txt` in `dir`, adding `-2`, `-3`, ... until
+/// the name is free. Never replaces an existing file.
+pub fn finalize(tmp: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<PathBuf> {
+    for n in 1u32.. {
+        let name = match n {
+            1 => format!("{stem}{suffix}.txt"),
+            n => format!("{stem}{suffix}-{n}.txt"),
+        };
+        let target = dir.join(name);
+        // A hard link fails atomically if the target exists; rename would replace it.
+        match std::fs::hard_link(tmp, &target) {
+            Ok(()) => {
+                std::fs::remove_file(tmp)?;
+                return Ok(target);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            // Filesystem without hard links (e.g. exFAT): check, then rename.
+            Err(_) if !target.exists() => {
+                std::fs::rename(tmp, &target)?;
+                return Ok(target);
+            }
+            Err(_) => continue,
+        }
+    }
+    unreachable!("ran out of suffixes")
+}
+
+/// One titled group of commands in a capture.
+#[derive(Debug)]
+pub struct Section {
+    pub title: &'static str,
+    pub commands: &'static [&'static str],
+}
+
+/// The fixed command sequence a capture sends after `init()`.
+pub const PLAN: &[Section] = &[
+    Section {
+        title: "identity",
+        commands: &["ATI", "STI", "ATRV"],
+    },
+    Section {
+        title: "protocol, headers on",
+        commands: &["ATH1", "ATSP0", "0100", "ATDP"],
+    },
+    Section {
+        title: "functional queries (all ECUs)",
+        commands: &[
+            "0120", "0140", "0160", "0101", "03", "07", "0902", "0904", "010C", "010D", "0105",
+        ],
+    },
+    Section {
+        title: "targeted query: engine ECU 7E0, replies from 7E8 only",
+        // ATAR drops the receive filter; ATSH 7DF restores the functional address so
+        // adapter state doesn't leak into a later session that skips ATZ.
+        commands: &[
+            "ATSH 7E0",
+            "ATCRA 7E8",
+            "0902",
+            "0101",
+            "03",
+            "ATAR",
+            "ATSH 7DF",
+        ],
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> Metadata {
+        Metadata {
+            vehicle: Vehicle::new("Land Rover", "Range Rover (L322)", 2008).unwrap(),
+            ignition: Ignition::On,
+            started: "2026-11-17T09:05:07-08:00[America/Los_Angeles]"
+                .parse()
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Land Rover"), "land-rover");
+        assert_eq!(slug("  Range Rover (L322) "), "range-rover-l322");
+        assert_eq!(slug("F-150 / XLT"), "f-150-xlt");
+        assert_eq!(slug("Citroën"), "citro-n");
+        assert_eq!(slug("--"), "");
+    }
+
+    #[test]
+    fn vehicle_rejects_empty_slugs() {
+        assert!(matches!(
+            Vehicle::new(" ", "x", 2000),
+            Err(InvalidVehicle::Make(_))
+        ));
+        assert!(matches!(
+            Vehicle::new("x", "()", 2000),
+            Err(InvalidVehicle::Model(_))
+        ));
+    }
+
+    #[test]
+    fn plausible_years() {
+        let v = |y| Vehicle::new("a", "b", y).unwrap();
+        assert!(v(1996).year_is_plausible(2026));
+        assert!(v(2027).year_is_plausible(2026));
+        assert!(!v(1995).year_is_plausible(2026));
+        assert!(!v(2028).year_is_plausible(2026));
+    }
+
+    #[test]
+    fn ignition_parses() {
+        assert_eq!("Running".parse::<Ignition>().unwrap(), Ignition::Running);
+        assert_eq!(" off ".parse::<Ignition>().unwrap(), Ignition::Off);
+        assert!("acc".parse::<Ignition>().is_err());
+    }
+
+    #[test]
+    fn names_and_header() {
+        let m = meta();
+        assert_eq!(
+            m.file_stem(),
+            "2008_land-rover_range-rover-l322_on_20261117-0905"
+        );
+        assert_eq!(m.temp_name(), ".tmp-20261117-090507.txt");
+        let h = m.header();
+        assert!(h.contains("\nmake: Land Rover\n"), "{h}");
+        assert!(h.contains("\nignition: on (key on, engine off)\n"), "{h}");
+        assert!(h.contains("\ndate: 2026-11-17T09:05:07-08:00\n"), "{h}");
+        assert!(!h.contains("America"), "zone name is left out: {h}");
+    }
+
+    #[test]
+    fn finalize_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("evoke-obd-fin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |body: &str| {
+            let p = dir.join(".tmp");
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let a = finalize(&mk("a"), &dir, "s", "").unwrap();
+        let b = finalize(&mk("b"), &dir, "s", "").unwrap();
+        let c = finalize(&mk("c"), &dir, "s", "-partial").unwrap();
+        assert_eq!(a.file_name().unwrap(), "s.txt");
+        assert_eq!(b.file_name().unwrap(), "s-2.txt");
+        assert_eq!(c.file_name().unwrap(), "s-partial.txt");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+        assert!(!dir.join(".tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn obd_commands() -> impl Iterator<Item = &'static str> {
+        PLAN.iter()
+            .flat_map(|s| s.commands.iter().copied())
+            .filter(|c| !c.starts_with("AT") && !c.starts_with("ST"))
+    }
+
+    #[test]
+    fn plan_never_clears_codes() {
+        for cmd in obd_commands() {
+            assert!(
+                cmd.chars().all(|c| c.is_ascii_hexdigit()),
+                "{cmd:?} is not a plain OBD request"
+            );
+            assert!(!cmd.starts_with("04"), "{cmd:?} is mode 04 (clear DTCs)");
+        }
+    }
+
+    #[test]
+    fn plan_restores_functional_addressing() {
+        let all: Vec<_> = PLAN.iter().flat_map(|s| s.commands.iter()).collect();
+        assert_eq!(all[all.len() - 2..], [&"ATAR", &"ATSH 7DF"]);
+    }
+}

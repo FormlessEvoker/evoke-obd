@@ -63,6 +63,10 @@ Findings:
 
 ## 3. Phase 1: `capture` subcommand
 
+**Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
+noted inline below. Not yet run against a real vehicle; it is tested against the
+synthetic `tests/fixtures/synthetic_capture.txt`.
+
 Goal: make recording a useful, labelled fixture one command.
 
 **Invocation.** `evoke-obd capture [conn flags] [--make M] [--model M] [--year Y] [--ignition off|on|running]`.
@@ -77,7 +81,7 @@ The prompt tells the person to put the car in that state and press Enter.
 
 **Files.**
 - Directory `captures/` is tracked via `.gitkeep`; its contents are git-ignored.
-- Written to `captures/.tmp-<timestamp>.txt` during the run, renamed on success to
+- Written to `captures/.tmp-<timestamp>-<pid>.txt` during the run, renamed on success to
   `captures/<year>_<make>_<model>_<ignition>_<YYYYMMDD-HHMM>.txt`. Make and model are
   lowercased with non-alphanumerics turned into `-`. Never overwrite; add a suffix.
 - On failure partway, rename to `...-partial.txt` rather than leaving something that
@@ -91,11 +95,16 @@ The prompt tells the person to put the car in that state and press Enter.
 2. Functional queries with headers on: `0120`, `0140`, `0160`, `0101`, `03`, `07`, `0902`,
    `0904`, `010C`, `010D`, `0105`.
 3. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then
-   `ATAR` to clear the receive filter. This shows whether the engine ECU can be queried
-   alone, which sidesteps interleaving entirely.
+   `ATAR` to clear the receive filter and `ATSH 7DF` to restore functional addressing
+   (adapter state persists across sessions, see finding 5). This shows whether the
+   engine ECU can be queried alone, which sidesteps interleaving entirely.
 
-A command that times out is not recorded (`send_raw` returns the error before
-recording). The capture warns and continues.
+A command that times out is not recorded as an exchange (`send_raw` returns the error
+before recording). The capture writes a `# timeout: <cmd> (partial: "...")` comment,
+warns and continues. `init()` failing or an I/O error ends the run as `-partial`.
+
+Ctrl-C is not handled: an interrupted run leaves its `.tmp-*` file, and the next
+`capture` lists any such leftovers when it starts.
 
 The capture does its own `ATH1` step after `init()`, so the existing `init()` and its
 tests are unchanged.

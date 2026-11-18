@@ -172,8 +172,14 @@ impl Metadata {
     }
 
     /// Name of the in-progress file, so an interrupted run is obviously incomplete.
+    /// The process ID keeps a leftover from a crashed run in the same second from
+    /// blocking a new one.
     pub fn temp_name(&self) -> String {
-        format!(".tmp-{}.txt", self.started.strftime("%Y%m%d-%H%M%S"))
+        format!(
+            ".tmp-{}-{}.txt",
+            self.started.strftime("%Y%m%d-%H%M%S"),
+            std::process::id()
+        )
     }
 
     /// Transcript header, as comment text (one field per line, no `#`).
@@ -423,7 +429,10 @@ mod tests {
             m.file_stem(),
             "2008_land-rover_range-rover-l322_on_20261117-0905"
         );
-        assert_eq!(m.temp_name(), ".tmp-20261117-090507.txt");
+        assert_eq!(
+            m.temp_name(),
+            format!(".tmp-20261117-090507-{}.txt", std::process::id())
+        );
         let h = m.header();
         assert!(h.contains("\nmake: Land Rover\n"), "{h}");
         assert!(h.contains("\nignition: on (key on, engine off)\n"), "{h}");

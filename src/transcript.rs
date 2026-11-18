@@ -84,6 +84,24 @@ impl Recorder {
         Ok(Self { out })
     }
 
+    /// Creates `path`, failing if it already exists (never overwrites a recording).
+    pub fn create_new(path: &Path) -> io::Result<Self> {
+        let out = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self { out })
+    }
+
+    /// Writes `text` as `#` comment lines (one per line of `text`); the parser skips them.
+    pub fn comment(&mut self, text: &str) -> io::Result<()> {
+        for line in text.lines() {
+            if line.is_empty() {
+                writeln!(self.out, "#")?;
+            } else {
+                writeln!(self.out, "# {line}")?;
+            }
+        }
+        self.out.flush()
+    }
+
     pub fn record(&mut self, ex: &Exchange) -> io::Result<()> {
         writeln!(self.out, "> {}", ex.command)?;
         writeln!(self.out, "< {}", escape(&ex.response))?;
@@ -143,6 +161,28 @@ mod tests {
         assert_eq!(ex.len(), 2);
         assert_eq!(ex[0].response, "ELM327 v1.4b\r\r");
         assert_eq!(ex[1].response, "");
+    }
+
+    #[test]
+    fn comments_round_trip_as_ignored_lines() {
+        let dir = std::env::temp_dir().join(format!("evoke-obd-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.txt");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut rec = Recorder::create_new(&path).unwrap();
+            rec.comment("make: Test\n\nyear: 2001").unwrap();
+            rec.record(&Exchange {
+                command: "ATI".into(),
+                response: "ELM327 v1.4b\r\r".into(),
+            })
+            .unwrap();
+        }
+        assert!(Recorder::create_new(&path).is_err(), "must not overwrite");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# make: Test\n#\n# year: 2001\n"));
+        assert_eq!(parse(&text).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

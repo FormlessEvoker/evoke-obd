@@ -63,6 +63,14 @@ impl<T: Transport> Elm<T> {
         self
     }
 
+    /// Write a `#` comment into the transcript, if recording. No-op otherwise.
+    pub fn annotate(&mut self, text: &str) -> io::Result<()> {
+        match &mut self.recorder {
+            Some(rec) => rec.comment(text),
+            None => Ok(()),
+        }
+    }
+
     /// Send one command and return everything before the `>` prompt, unparsed.
     pub fn send_raw(&mut self, command: &str) -> Result<String, CommandError> {
         let command = command.trim();

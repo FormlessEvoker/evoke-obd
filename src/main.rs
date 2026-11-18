@@ -24,6 +24,8 @@ enum Command {
     Raw {
         #[command(flatten)]
         conn: Connection,
+        #[command(flatten)]
+        rec: Recording,
         /// Run the init sequence (ATZ, ATE0, ATL0, ATS1, ATH0) first
         #[arg(long)]
         init: bool,
@@ -35,6 +37,8 @@ enum Command {
     Info {
         #[command(flatten)]
         conn: Connection,
+        #[command(flatten)]
+        rec: Recording,
     },
 }
 
@@ -53,9 +57,6 @@ struct Connection {
     /// Replay a recorded transcript instead of opening a port (takes precedence over --port)
     #[arg(long)]
     replay: Option<PathBuf>,
-    /// Append every exchange to this transcript file
-    #[arg(long)]
-    record: Option<PathBuf>,
     /// Seconds to wait for the adapter's prompt
     #[arg(long, default_value_t = 5.0)]
     timeout: f64,
@@ -75,13 +76,25 @@ impl Connection {
             ),
             (None, None) => unreachable!("clap requires --port or --replay"),
         };
-        let mut elm = Elm::new(transport).with_timeout(Duration::from_secs_f64(self.timeout));
-        if let Some(path) = &self.record {
-            let rec = Recorder::append(path)
-                .with_context(|| format!("opening transcript {}", path.display()))?;
-            elm = elm.with_recorder(rec);
-        }
-        Ok(elm)
+        Ok(Elm::new(transport).with_timeout(Duration::from_secs_f64(self.timeout)))
+    }
+}
+
+#[derive(Args)]
+struct Recording {
+    /// Append every exchange to this transcript file
+    #[arg(long)]
+    record: Option<PathBuf>,
+}
+
+impl Recording {
+    fn attach<T: Transport>(&self, elm: Elm<T>) -> Result<Elm<T>> {
+        let Some(path) = &self.record else {
+            return Ok(elm);
+        };
+        let rec = Recorder::append(path)
+            .with_context(|| format!("opening transcript {}", path.display()))?;
+        Ok(elm.with_recorder(rec))
     }
 }
 
@@ -90,10 +103,11 @@ fn main() -> Result<()> {
         Command::Ports => ports(),
         Command::Raw {
             conn,
+            rec,
             init,
             show_parsed,
-        } => raw(&conn, init, show_parsed),
-        Command::Info { conn } => info(&conn),
+        } => raw(&conn, &rec, init, show_parsed),
+        Command::Info { conn, rec } => info(&conn, &rec),
     }
 }
 
@@ -118,8 +132,8 @@ fn ports() -> Result<()> {
     Ok(())
 }
 
-fn raw(conn: &Connection, init: bool, show_parsed: bool) -> Result<()> {
-    let mut elm = conn.open()?;
+fn raw(conn: &Connection, rec: &Recording, init: bool, show_parsed: bool) -> Result<()> {
+    let mut elm = rec.attach(conn.open()?)?;
     if init {
         elm.init().context("init sequence")?;
         eprintln!("(initialized)");
@@ -156,8 +170,8 @@ fn raw(conn: &Connection, init: bool, show_parsed: bool) -> Result<()> {
     Ok(())
 }
 
-fn info(conn: &Connection) -> Result<()> {
-    let mut elm = conn.open()?;
+fn info(conn: &Connection, rec: &Recording) -> Result<()> {
+    let mut elm = rec.attach(conn.open()?)?;
     elm.init().context("init sequence")?;
     let id = elm.identify()?;
     println!("adapter:  {}", id.elm_id);

@@ -8,7 +8,7 @@ use evoke_obd::transport::{ReplayTransport, Transport};
 
 fn fixture() -> Vec<Exchange> {
     let path = format!(
-        "{}/tests/fixtures/synthetic_capture.txt",
+        "{}/tests/fixtures/capture_key_on_engine_off.txt",
         env!("CARGO_MANIFEST_DIR")
     );
     transcript::load(path.as_ref()).expect("load fixture")
@@ -41,7 +41,8 @@ fn full_capture_replays_and_records_identically() {
     let adapter = summary.adapter.unwrap();
     assert_eq!(adapter.elm_id, "ELM327 v1.4b");
     assert_eq!(adapter.stn_id.as_deref(), Some("STN2232 v5.12.4"));
-    assert_eq!(summary.responders, ["7E8", "7E9"]);
+    // Arrival order as recorded; it varies between requests on a real bus.
+    assert_eq!(summary.responders, ["7E9", "7E8"]);
     assert!(summary.timeouts.is_empty());
     assert_eq!(sections.len(), 1 + capture::PLAN.len());
 

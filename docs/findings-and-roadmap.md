@@ -1,7 +1,7 @@
 # Findings and roadmap
 
-Status as of 2026-11-17, after the first captures from real hardware and the first three
-runs of `evoke-obd capture`.
+Status as of 2026-12-27, after the first captures from real hardware and nine runs of
+`evoke-obd capture`, five of them with mode 06.
 
 ## 1. Where the project stands
 
@@ -126,11 +126,40 @@ Findings (numbered on from section 2):
     low. The running capture was a cold start: fast idle around 1550 RPM, versus about
     897 RPM warm in section 2.
 
+### Later runs, with mode 06
+
+Six more engine-running captures were taken on the same vehicle: four in one session (A)
+and two in a later one (B). All but the first include the mode 06 queries. Every command
+got a reply, with no timeouts. The last run is in
+`tests/fixtures/capture_engine_running.txt`, de-identified the same way.
+
+Cylinder 4 misfire counts (MID `A5`):
+
+| Capture | Coolant | TID `0C` (this driving cycle) | TID `0B` (10-cycle average) |
+|---|---|---|---|
+| A, first with mode 06 | 85 °C | 687 | 209 |
+| A, 4 min later | 85 °C | 747 | 209 |
+| A, 15 min later | 85 °C | 890 | 209 |
+| B, cold start | 29 °C | 1 | 848 |
+| B, 30 min later | 83 °C | 2396 | 848 |
+
+20. **Only 7E8 answers mode 06**, and its support masks chain like mode 01's. `06A0`
+    returns `78 00 00 00`: MIDs `A2` to `A5` (cylinders 1 to 4) are supported and `A1`
+    (general misfire data) is not, so `06A1` returns `NO DATA`. So do `06C0` and `06E0`.
+21. **Mode 06 reply layout on CAN.** After `46`, each result is 9 bytes: MID, TID, unit
+    and scaling ID, then value, minimum and maximum (2 bytes each). Each misfire MID
+    returns two results in one 19-byte ISO-TP message. Unit `24` is a plain count. The
+    limits are `0000` to `FFFF`, so the pass/fail limits carry no information here. The
+    TID meanings above are the standard ones, not confirmed for this vehicle.
+22. **The misfire is confined to cylinder 4**, matching P0304, which was stored and
+    pending in all six runs. Cylinders 1 to 3 read 0 or 1 throughout. The average rose
+    from 209 to 848 between the two sessions.
+
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
-noted inline below. Run against a real vehicle three times (section 3); tested against
-the de-identified `tests/fixtures/capture_key_on_engine_off.txt`.
+noted inline below. Run against a real vehicle nine times (section 3); tested against
+the de-identified `tests/fixtures/capture_engine_running.txt`.
 
 Goal: make recording a useful, labelled fixture one command.
 
@@ -159,7 +188,10 @@ The prompt tells the person to put the car in that state and press Enter.
 1. Setup and identity: `init()`, `ATI`, `STI`, `ATRV`, then `ATH1`, `ATSP0`, `0100`, `ATDP`.
 2. Functional queries with headers on: `0120`, `0140`, `0160`, `0101`, `03`, `07`, `0902`,
    `0904`, `010C`, `010D`, `0105`.
-3. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then
+3. **Mode 06 (on-board monitor results):** the support masks `0600` to `06E0`, then `06A1`
+   to `06A5` for misfire data (general, cylinders 1 to 4). Added in capture format 3; the
+   five development captures that already have it are labelled format 2.
+4. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then
    `ATAR` to clear the receive filter and `ATSH 7DF` to restore functional addressing
    (adapter state persists across sessions, see finding 5). This shows whether the
    engine ECU can be queried alone, which sidesteps interleaving entirely.
@@ -195,8 +227,8 @@ Build against the real transcripts, in this order:
    report "engine ECU not responding" rather than "no codes" (finding 11).
 5. Mode 09 VIN and calibration IDs, with ISO-TP multi-frame reassembly keyed by CAN ID and
    cut to the first-frame length (finding 15).
-6. Base the OBD tests on `capture_key_on_engine_off.txt` plus de-identified key-off and
-   running captures, and retire `synthetic_elm327_info.txt` from `tests/replay.rs`.
+6. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
+   `capture_engine_running.txt`, plus a de-identified key-off capture, and retire `synthetic_elm327_info.txt` from `tests/replay.rs`.
 
 ## 6. Possible future work
 

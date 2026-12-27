@@ -8,7 +8,7 @@ use evoke_obd::transport::{ReplayTransport, Transport};
 
 fn fixture() -> Vec<Exchange> {
     let path = format!(
-        "{}/tests/fixtures/capture_key_on_engine_off.txt",
+        "{}/tests/fixtures/capture_engine_running.txt",
         env!("CARGO_MANIFEST_DIR")
     );
     transcript::load(path.as_ref()).expect("load fixture")

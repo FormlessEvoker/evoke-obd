@@ -17,7 +17,9 @@ use crate::transport::Transport;
 /// Bumped when the header fields, the command plan or the transcript lines change shape.
 ///
 /// 2: timeouts are recorded as `!` lines (format 1 only wrote a `# timeout:` comment).
-pub const FORMAT_VERSION: u32 = 2;
+/// 3: mode 06 queries added to the plan. Some development captures labelled format 2
+/// already contain them.
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Ignition state, as declared by the person running the capture (never inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +280,17 @@ pub const PLAN: &[Section] = &[
         title: "functional queries (all ECUs)",
         commands: &[
             "0120", "0140", "0160", "0101", "03", "07", "0902", "0904", "010C", "010D", "0105",
+        ],
+        restore: &[],
+    },
+    Section {
+        title: "on-board monitor results (mode 06)",
+        // Support bitmaps for every MID range (a fixed plan can't follow them), then
+        // misfire general data (A1) and cylinders 1-4 (A2-A5). Unsupported MIDs answer
+        // NO DATA.
+        commands: &[
+            "0600", "0620", "0640", "0660", "0680", "06A0", "06C0", "06E0", "06A1", "06A2", "06A3",
+            "06A4", "06A5",
         ],
         restore: &[],
     },

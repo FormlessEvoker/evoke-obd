@@ -19,6 +19,10 @@ Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handlin
 `tests/capture.rs` replays a de-identified real capture; `tests/replay.rs` still uses
 the synthetic `synthetic_elm327_info.txt`.
 
+**Direction (revised 2026-12-27).** The long-term goal is a collector that runs unattended
+in the car and logs OBD data over months, to study trends. Section 5 has the overall plan
+and the order of the phases.
+
 ## 2. What the first real captures showed
 
 The captures use a generic vehicle profile, with adapter `STN2232 v5.12.4`
@@ -211,17 +215,102 @@ tests are unchanged.
 **Out of scope for phase 1:** online vehicle lookup, `capture.cfg`, VIN redaction or
 promotion into `tests/fixtures/`, and inferring the scenario from the data.
 
-## 5. Phase 2: OBD layer
+## 5. Plan: long-term telemetry
 
-Build against the real transcripts, in this order:
+| Phase | Outcome | Status |
+|---|---|---|
+| 1. Capture | Labelled snapshots (section 4) | Done |
+| 2. Minimal logger | `evoke-obd log` saves timed raw replies (section 6) | Next |
+| 3. Unattended collector | Runs headless on a Raspberry Pi in the car (section 7) | |
+| 4. Decoding and trends | OBD layer, then analysis of logged drives (section 8) | |
+| 5. Hold-up power | Rides through cranking, shuts down cleanly (section 9) | |
+| 6. Upload and home server | Automatic transfer and storage (section 9) | Needs a server |
+
+Phase 4 can overlap with 2 and 3.
+
+**Why logging comes before decoding.** Raw replies stored with their request and timing can
+be decoded later, and decoded again if a decoder turns out to be wrong. The current
+vehicle is due for an engine replacement, so data from the present engine can't be
+collected afterwards. The cost is no readable output at first, and the signals to log have
+to be chosen up front.
+
+**Principles.**
+- The car comes first. The logger sends only read requests from a fixed allowlist, never
+  mode `04`, one at a time and at a modest rate, and backs off on errors.
+- Power can be lost at any moment, including mid-write. Clean shutdown is a bonus, never
+  a requirement.
+- No phone, permanent connectivity or third-party cloud is needed.
+
+**Structure.**
+- The library owns the adapter, the polling session (schedule, timeouts, recovery) and
+  later the OBD decoders. The adapter handles one request at a time and keeps its settings
+  between requests, so a single process owns the port.
+- The logger owns storage and files.
+- On the Pi it is one Rust binary run by systemd. Elixir there (supervising the binary
+  through a Port, or under Nerves) was considered and dropped: it adds parts without
+  solving a current problem. A NIF was rejected because a native crash can take down the
+  whole VM. Elixir remains an option for the home server.
+
+## 6. Phase 2: minimal logger
+
+1. Fix late replies after a timeout. Input is cleared before each command, but a reply that
+   arrives after that could still be recorded against the next command. Likely fix: after a
+   timeout, wait for the late prompt or a short quiet period before sending anything else.
+   This comes first because a mismatched reply in a log is a wrong reading. Checking that
+   a reply matches its request catches many cases, but not a repeat of the same request.
+2. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
+   with a schedule per signal. Start at about 2 to 5 requests per second in total, then
+   measure what the adapter and ECU sustain. Restore addressing on exit, as `capture` does.
+3. Storage in SQLite, using small, fully synced transactions so that a power cut loses only
+   the last few seconds. Each sample holds the request, raw reply or timeout, a boot ID,
+   monotonic time and wall-clock time. Each run also records the tool version and adapter.
+4. Try it on a laptop first, then by hand on the Pi.
+
+Proposed signals. The engine ECU's masks in `capture_engine_running.txt` list all of these
+mode 01 PIDs. The intervals are starting points:
+
+| Interval | Signals |
+|---|---|
+| About 1 s | RPM `0C`, load `04`, speed `0D` |
+| About 5 s | Fuel trims `06` `07`, intake pressure `0B`, airflow `10`, timing `0E`, throttle `11`, fuel rail pressure `23` |
+| About 10 s | Coolant `05`, intake air `0F`, module voltage `42`, ambient air `46`, misfire counts `06A2` to `06A5` |
+| Once per run | Run time `1F`, barometric pressure `33`, `0101`, `03`, `07` |
+
+Together these come to about 5 requests per second, the top of the starting range. If that
+proves too fast, lengthen the intervals or drop signals.
+
+## 7. Phase 3: unattended collector
+
+Target: Raspberry Pi 3B on Raspberry Pi OS Lite with the adapter on USB, powered from a
+socket that switches off with the ignition.
+
+- Start on boot under systemd and restart after a crash.
+- Wait and retry when the adapter is missing or unplugged, or when the engine ECU is asleep.
+- Protect the SD card: read-only system partition if practical, with the log on its own
+  partition. Test by cutting power repeatedly on the bench.
+- Time: the Pi has no battery-backed clock and usually boots offline. Order samples by boot
+  and monotonic time. A small clock module is recommended, since trends over months need
+  reliable dates.
+- Getting data off, first version: bring the Pi indoors, let it join the home network and
+  copy over SSH. It must therefore boot normally with no adapter attached. A Wi-Fi hotspot
+  or automatic copy to a USB stick are later options.
+- Known limit: the start of each drive is missed while the Pi boots, and cranking may
+  briefly cut its power.
+- Check the adapter's sleep current, since it stays plugged in when the Pi loses power and
+  the resting battery voltage already looks low (finding 19).
+- Tests: extend replay with a simulated adapter that can delay, disconnect and go silent.
+
+## 8. Phase 4: decoding and trends
+
+Build the OBD layer against the real transcripts, in this order:
 
 1. Response framing: check the `41 <pid>` echo, handle `NO DATA`, return a list of per-ECU
    responses (using headers to attribute them; order is not stable, finding 13). Include
    ISO-TP multi-frame reassembly keyed by CAN ID and cut to the first-frame length
-   (finding 15); steps 4 to 6 all need it.
+   (finding 15); steps 4, 5 and 7 need it.
 2. Supported-PID discovery by chaining `0100`/`0120`/... bitmasks, per ECU (finding 14).
-3. A few decoders: RPM, speed, coolant temperature, engine load, throttle, intake air temp.
-   When several ECUs answer a PID, prefer the engine ECU (finding 17).
+3. Decoders for the logged signals (section 6). When several ECUs answer a PID,
+   prefer the engine ECU (finding 17).
 4. Mode 03/07 DTC parsing into `P`/`C`/`B`/`U` codes, including the CAN count byte
    (finding 16), plus the count and MIL bit from `0101`. Three or more codes make a
    multi-frame reply. Report which ECUs answered so that a partial responder set is
@@ -230,19 +319,35 @@ Build against the real transcripts, in this order:
 5. Mode 06 misfire counts per cylinder (MIDs `A2` onward, TIDs `0B` and `0C`; findings 20
    to 22). General mode 06 decoding is left for later: it needs the full unit and scaling
    table, and many test IDs are manufacturer-specific.
-6. Mode 09 VIN and calibration IDs.
-7. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
+6. Freeze-frame data (mode 02): the conditions stored when a code was set. The engine ECU
+   lists support for PID `02`, the code that triggered the frame.
+7. Mode 09 VIN and calibration IDs.
+8. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
    `capture_engine_running.txt`, plus a de-identified key-off capture, and retire
    `synthetic_elm327_info.txt` from `tests/replay.rs`.
 
-## 6. Possible future work
+Then decode logged drives and look for trends, on a laptop at first. Decoded values are
+derived from the raw replies and can always be rebuilt.
 
-- Late replies after a timeout. Input is cleared before each command, but a reply that
-  arrives after that could still be recorded against the next command. Likely fix: after a
-  timeout, wait for the late prompt or a short quiet period before sending anything else.
-  Do this before phase 2's live queries rely on it, since a mismatched reply there is a
-  wrong reading. Checking that a reply matches its request catches many cases, but not a
-  repeat of the same request.
+- Compare like with like: fuel trims at warm idle, time to warm up, voltage while running.
+- Record maintenance as dated events. In particular, treat the engine replacement as a
+  break, so that trends don't run straight across it.
+
+## 9. Phases 5 and 6: hold-up power, upload and home server
+
+**Hold-up power.** A battery or supercapacitor board that carries the Pi through cranking
+and keeps it up briefly after the ignition goes off. It should signal the loss of input
+power so the logger can finish and shut down. Heat in a parked car matters: supercapacitors
+usually tolerate it better than lithium cells, but may not last long enough for an upload.
+It does not remove the boot delay at the start of a drive.
+
+**Upload and home server.** Resumable batches that can be sent twice without creating
+duplicates, and no deletion on the Pi until the server confirms receipt. Wi-Fi where the
+car is parked is unreliable, so uploads must cope with short, broken connections. Hold-up
+power would widen the window after a drive. The server's design is open until one exists.
+
+## 10. Possible future work
+
 - `capture.cfg` (TOML): default make/model, default answer for the vehicle lookup.
 - Opt-in online vehicle lookup (e.g. NHTSA vPIC) from the VIN. Opt-in because it sends the
   VIN to a third party; if declined, fall through to the make/model/year prompts.
@@ -253,12 +358,18 @@ Build against the real transcripts, in this order:
   on a mismatch, noting that the declared value stays authoritative. Voltage is the most
   reliable signal so far; responder set may help per vehicle; RPM does not (finding 18).
 - Live data view, DTC clear (with an explicit confirmation, since it also resets readiness
-  monitors), freeze-frame data (mode 02), and manufacturer-specific STN features.
+  monitors), and manufacturer-specific STN features.
 - Support for adapters other than STN2232 and for non-CAN protocols (ISO 9141, KWP),
   driven by more real captures.
 
-## 7. Open questions
+## 11. Open questions
 
+- When the engine replacement happens, and so how soon phase 2 needs to be collecting data.
+- Whether to add a clock module in phase 3. Without one, drives stay in order but their
+  dates may be wrong.
+- What polling rate the adapter and engine ECU sustain without errors.
+- How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
+  can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID
   masks alone, or only guessed.~~ Partly answered (finding 12): a targeted `7E0` query
   confirms the engine ECU. Other roles still rest on the standard address convention.

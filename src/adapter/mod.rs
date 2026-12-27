@@ -12,6 +12,10 @@ pub use response::{AdapterError, Response};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What [`Elm::init`] sends: reset, then the settings, which must each answer `OK`.
+pub const INIT_RESET: &str = "ATZ";
+pub const INIT_SETTINGS: [&str; 4] = ["ATE0", "ATL0", "ATS1", "ATH0"];
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error("I/O error: {0}")]
@@ -152,8 +156,8 @@ impl<T: Transport> Elm<T> {
     /// Reset and put the adapter in a predictable state:
     /// echo off, linefeeds off, spaces on, headers off.
     pub fn init(&mut self) -> Result<(), CommandError> {
-        self.send_raw("ATZ")?;
-        for cmd in ["ATE0", "ATL0", "ATS1", "ATH0"] {
+        self.send_raw(INIT_RESET)?;
+        for cmd in INIT_SETTINGS {
             self.expect_ok(cmd)?;
         }
         Ok(())

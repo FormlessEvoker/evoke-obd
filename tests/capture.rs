@@ -44,6 +44,7 @@ fn full_capture_replays_and_records_identically() {
     // Arrival order as recorded; it varies between requests on a real bus.
     assert_eq!(summary.responders, ["7E9", "7E8"]);
     assert!(summary.timeouts.is_empty());
+    assert_eq!(summary.answered, expected.len(), "init commands count too");
     assert_eq!(sections.len(), 1 + capture::PLAN.len());
 
     let text = std::fs::read_to_string(&out).unwrap();
@@ -110,6 +111,7 @@ fn timeout_is_noted_and_capture_continues() {
     .unwrap();
 
     assert_eq!(summary.timeouts, ["0904"]);
+    assert_eq!(summary.answered, fixture().len() - 1);
     assert_eq!(timeouts, 1);
     assert_eq!(elm.into_transport().inner.remaining(), 0);
     let text = std::fs::read_to_string(&out).unwrap();

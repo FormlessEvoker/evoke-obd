@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 use jiff::ZonedDateTime;
 
-use crate::adapter::{AdapterInfo, CommandError, Elm, Response};
+use crate::adapter::{AdapterInfo, CommandError, Elm, INIT_SETTINGS, Response};
 use crate::transport::Transport;
 
 /// Bumped when the header fields, the command plan or the transcript lines change shape.
@@ -322,7 +322,8 @@ pub enum Event<'a> {
 #[derive(Debug, Default)]
 pub struct Summary {
     pub adapter: Option<AdapterInfo>,
-    /// Commands that got a response (including `NO DATA`, `?` and adapter errors).
+    /// Commands that got a response (including `NO DATA`, `?` and adapter errors),
+    /// counting the ones `init()` sends.
     pub answered: usize,
     pub timeouts: Vec<String>,
     /// CAN IDs of the ECUs that answered the headers-on `0100`, in arrival order.
@@ -345,6 +346,8 @@ pub fn run<T: Transport>(
     on_event(Event::Section("init"));
     elm.annotate("--- init ---")?;
     elm.init()?;
+    // init() only succeeds if the reset and every setting were answered.
+    summary.answered += 1 + INIT_SETTINGS.len();
 
     for section in PLAN {
         on_event(Event::Section(section.title));

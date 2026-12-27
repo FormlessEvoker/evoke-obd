@@ -220,7 +220,8 @@ promotion into `tests/fixtures/`, and inferring the scenario from the data.
 | Phase | Outcome | Status |
 |---|---|---|
 | 1. Capture | Labelled snapshots (section 4) | Done |
-| 2. Plug-in logger | Plug in a Raspberry Pi for a drive and it logs timed raw replies (section 6) | Next |
+| 2a. Plug-in logger: first drives | Plug in a Raspberry Pi for a drive and it logs timed raw replies (section 6) | Next |
+| 2b. Plug-in logger: refinements | Reliable dates, freeze detection, tuned polling (section 6) | |
 | 3. Permanent install | The Pi and adapter stay in the car (section 7) | Optional |
 | 4. Decoding and trends | OBD layer, then analysis of logged drives (section 8) | |
 | 5. Hold-up power | Rides through cranking, shuts down cleanly (section 9) | |
@@ -268,7 +269,7 @@ more useful for trends than logging occasional random ones.
 
 Unplugging is still an abrupt power cut, so crash-safe writes are required from the start.
 
-**Build order.**
+### Phase 2a: first drives
 
 1. Fix late replies after a timeout. Input is cleared before each command, but a reply that
    arrives after that could still be recorded against the next command. Likely fix: after a
@@ -276,41 +277,83 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    This comes first because a mismatched reply in a log is a wrong reading. Checking that
    a reply matches its request catches many cases, but not a repeat of the same request.
 2. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
-   with a schedule per signal. Start at about 2 to 5 requests per second in total, then
-   measure what the adapter and ECU sustain. Restore addressing on exit, as `capture` does.
+   with a schedule per signal. The captures hold no timing data, so record how long each
+   request takes and measure what the adapter and ECU sustain. Restore addressing on exit,
+   as `capture` does.
 3. Storage in SQLite, using small, fully synced transactions so that a power cut loses only
    the last few seconds. Each sample holds the request, raw reply or timeout, a boot ID,
-   monotonic time and wall-clock time. Each run also records the tool version and adapter.
-4. Try it in the car on a laptop. This needs neither the Pi nor a clock module, so it is the
-   quickest way to start collecting data from the current engine.
-5. Move to a Raspberry Pi 3B on Raspberry Pi OS Lite, with the adapter on USB. A systemd
-   service starts at boot, waits for the adapter and engine ECU, begins logging by itself,
-   and restarts after a crash.
-6. Status light, on the Pi's own LED if practical. It must mean "samples are being saved",
-   not just "powered on".
-7. Add a clock module. The Pi 3B has no battery-backed clock and boots offline in the car.
-   Prefer a DS3231 board made for a non-rechargeable coin cell; it draws nothing from the
-   car while parked. Samples are still ordered by boot and monotonic time. Drives logged
-   before the module is fitted need their dates noted by hand.
+   monotonic time and wall-clock time. Each run also records the tool version and adapter,
+   plus a short log of errors, reconnects and restarts. Logs live in a git-ignored folder.
+4. Raspberry Pi 3B on Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on the
+   development machine and copy the binary over, since compiling on a Pi 3B is slow.
+5. Automatic start and status light (below).
+6. First drives. Note each drive's date by hand until the clock module is fitted.
 
-**Getting data off.** Bring the Pi indoors, let it join the home network and copy over SSH.
-It must therefore boot normally with no adapter attached.
+There are no laptop drives: a laptop is for development and, at most, short tests while
+parked.
 
-**Tests.** Extend replay with a simulated adapter that can delay, disconnect and go silent.
-Cut the Pi's power repeatedly on the bench.
+**Making sure it runs.**
+- **systemd** starts the logger at boot and restarts it whenever it exits, with the start
+  limit turned off so it never gives up. It must not depend on the network, because the Pi
+  boots offline in the car.
+- **The logger** waits and retries, rather than exiting, when the adapter is missing or the
+  engine ECU doesn't answer. It opens the adapter by its fixed `/dev/serial/by-id/` path,
+  since `/dev/ttyUSB0` can change.
+- **The status light** shows whether data is being saved. The program blinks it only after
+  a batch has been written, so a crash can't leave it looking healthy:
 
-Proposed signals. The engine ECU's masks in `capture_engine_running.txt` list all of these
-mode 01 PIDs. The intervals are starting points:
+| Light | Meaning |
+|---|---|
+| One blink every few seconds | Saving data |
+| Quick double blink | Running, but waiting for the adapter or car |
+| Neither pattern | Something is wrong |
+
+The Pi's green activity LED may be enough; otherwise use an LED on the GPIO pins.
+
+### Phase 2b: refinements
+
+- Clock module. The Pi 3B has no battery-backed clock and boots offline in the car. Prefer
+  a DS3231 board made for a non-rechargeable coin cell; it draws nothing from the car while
+  parked. Samples are still ordered by boot and monotonic time.
+- systemd watchdog, so that a logger that freezes without exiting is restarted too.
+- Tune the intervals below using the timings measured in 2a.
+
+### Getting data off
+
+Bring the Pi indoors, let it join the home network and copy over SSH. It must therefore
+boot normally with no adapter attached. Delete nothing from the Pi until the copy has been
+checked.
+
+### Tests
+
+- Extend replay with a simulated adapter that can delay, disconnect and go silent.
+- On the bench: boot with no adapter and look for the double blink, kill the logger and see
+  it restart, and cut the Pi's power repeatedly mid-write.
+
+### Proposed signals
+
+The engine ECU's masks in `capture_engine_running.txt` list all of these mode 01 PIDs. The
+intervals are starting points:
 
 | Interval | Signals |
 |---|---|
-| About 1 s | RPM `0C`, load `04`, speed `0D` |
-| About 5 s | Fuel trims `06` `07`, intake pressure `0B`, airflow `10`, timing `0E`, throttle `11`, fuel rail pressure `23` |
-| About 10 s | Coolant `05`, intake air `0F`, module voltage `42`, ambient air `46`, misfire counts `06A2` to `06A5` |
-| Once per run | Run time `1F`, barometric pressure `33`, `0101`, `03`, `07` |
+| About 1 s | RPM `010C`, load `0104` |
+| About 2 s | Speed `010D` |
+| About 5 s | Fuel trims `0106` `0107`, intake pressure `010B`, airflow `0110`, measured mixture `0134`, commanded mixture `0144` |
+| About 10 s | Fuel system status `0103`, coolant `0105`, timing `010E`, throttle `0111`, fuel rail pressure `0123`, misfire counts `06A2` to `06A5` |
+| About 1 min | Intake air `010F`, module voltage `0142`, ambient air `0146`, code status `0101`, stored codes `03`, pending codes `07` |
+| Once per run | Run time `011F`, barometric pressure `0133`, freeze-frame data (mode `02`) |
 
-Together these come to about 5 requests per second, the top of the starting range. If that
+Together these come to just under 5 requests per second. That rate is an estimate; if it
 proves too fast, lengthen the intervals or drop signals.
+
+- Fuel trims only mean much when the fuel system status shows closed loop, that is, when
+  the engine is correcting its mixture from the oxygen sensor.
+- Codes are checked every minute so that one appearing mid-drive isn't missed until the
+  next drive.
+- Freeze-frame data is logged raw now, because the current engine's may be gone by phase 4.
+  Mode `02` hasn't been tried on this vehicle: read its support mask (`020000`) and the
+  triggering code (`020200`) first, then choose a fixed list of PIDs.
 
 ## 7. Phase 3: permanent install (optional)
 
@@ -346,8 +389,8 @@ Build the OBD layer against the real transcripts, in this order:
 5. Mode 06 misfire counts per cylinder (MIDs `A2` onward, TIDs `0B` and `0C`; findings 20
    to 22). General mode 06 decoding is left for later: it needs the full unit and scaling
    table, and many test IDs are manufacturer-specific.
-6. Freeze-frame data (mode 02): the conditions stored when a code was set. The engine ECU
-   lists support for PID `02`, the code that triggered the frame.
+6. Freeze-frame data (mode 02), from the raw replies logged since phase 2a: the conditions
+   stored when a code was set.
 7. Mode 09 VIN and calibration IDs.
 8. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
    `capture_engine_running.txt`, plus a de-identified key-off capture, and retire
@@ -391,6 +434,8 @@ power would widen the window after a drive. The server's design is open until on
 
 ## 11. Open questions
 
+- Which trends matter most: fuel trims, warm-up time, misfires by driving condition,
+  charging voltage or fuel economy. The answer should drive the signal list.
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
 - What polling rate the adapter and engine ECU sustain without errors.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires

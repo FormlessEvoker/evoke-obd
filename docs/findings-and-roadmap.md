@@ -237,6 +237,12 @@ Build against the real transcripts, in this order:
 
 ## 6. Possible future work
 
+- Late replies after a timeout. Input is cleared before each command, but a reply that
+  arrives after that could still be recorded against the next command. Likely fix: after a
+  timeout, wait for the late prompt or a short quiet period before sending anything else.
+  Do this before phase 2's live queries rely on it, since a mismatched reply there is a
+  wrong reading. Checking that a reply matches its request catches many cases, but not a
+  repeat of the same request.
 - `capture.cfg` (TOML): default make/model, default answer for the vehicle lookup.
 - Opt-in online vehicle lookup (e.g. NHTSA vPIC) from the VIN. Opt-in because it sends the
   VIN to a third party; if declined, fall through to the make/model/year prompts.

@@ -4,7 +4,7 @@
 //! sends mode `04` (clear DTCs), which also resets readiness monitors.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -221,18 +221,14 @@ pub fn finalize(tmp: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<
         };
         let target = dir.join(name);
         // A hard link fails atomically if the target exists; rename would replace it.
-        let linked = match fs::hard_link(tmp, &target) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
-                // Filesystem without hard links (e.g. exFAT).
-                copy_new(tmp, &target)
-            }
-            other => other,
+        let moved = match fs::hard_link(tmp, &target) {
+            Ok(()) => fs::remove_file(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            // Filesystem without hard links (e.g. exFAT).
+            Err(_) => reserve_and_rename(tmp, &target),
         };
-        match linked {
-            Ok(()) => {
-                fs::remove_file(tmp)?;
-                return Ok(target);
-            }
+        match moved {
+            Ok(()) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -240,17 +236,19 @@ pub fn finalize(tmp: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<
     unreachable!("ran out of suffixes")
 }
 
-/// Copy `from` to a new file `to`, failing with `AlreadyExists` if `to` exists (checked
-/// atomically by the create). On failure `to` is removed and `from` is untouched.
-fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
-    let mut src = File::open(from)?;
-    let mut out = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let copied = io::copy(&mut src, &mut out).and_then(|_| out.sync_all());
-    if copied.is_err() {
-        drop(out);
+/// Rename `from` to `to`, failing with `AlreadyExists` if `to` exists.
+///
+/// Rename alone would replace an existing capture, so the name is first claimed by
+/// atomically creating an empty file, and the rename then replaces only that. Being
+/// interrupted in between leaves an obviously empty `to` and an intact `from`; copying
+/// the contents instead could leave a truncated file that looks complete.
+fn reserve_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    drop(File::create_new(to)?);
+    let renamed = fs::rename(from, to);
+    if renamed.is_err() {
         let _ = fs::remove_file(to);
     }
-    copied
+    renamed
 }
 
 /// One titled group of commands in a capture.
@@ -522,20 +520,25 @@ mod tests {
 
     /// The fallback for filesystems without hard links.
     #[test]
-    fn copy_new_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("evoke-obd-copy-{}", std::process::id()));
+    fn reserve_and_rename_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("evoke-obd-reserve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         std::fs::write(&src, "new").unwrap();
-        copy_new(&src, &dst).unwrap();
+        reserve_and_rename(&src, &dst).unwrap();
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+        assert!(!src.exists());
 
         std::fs::write(&src, "newer").unwrap();
-        let err = copy_new(&src, &dst).unwrap_err();
+        let err = reserve_and_rename(&src, &dst).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
         assert!(src.exists(), "source kept on failure");
+
+        let other = dir.join("other");
+        reserve_and_rename(&dir.join("missing"), &other).unwrap_err();
+        assert!(!other.exists(), "reservation removed when the rename fails");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

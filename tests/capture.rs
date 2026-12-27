@@ -203,3 +203,56 @@ fn failure_in_targeted_section_still_restores_addressing() {
         "{text}"
     );
 }
+
+/// A transcript writer that fails for good (like a full disk) once `trigger` would be
+/// written.
+struct FailsAt {
+    trigger: &'static str,
+    written: String,
+    failed: bool,
+}
+
+impl io::Write for FailsAt {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written.push_str(&String::from_utf8_lossy(buf));
+        self.failed |= self.written.contains(self.trigger);
+        if self.failed {
+            return Err(io::Error::other("disk full"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn recorder_failure_in_targeted_section_still_restores_addressing() {
+    // The adapter accepts `ATCRA 7E8`, but recording it fails, as does every later write.
+    let mut exchanges = fixture();
+    let at = exchanges
+        .iter()
+        .position(|ex| ex.command == "ATCRA 7E8")
+        .unwrap();
+    exchanges.drain(at + 1..at + 4);
+
+    let transport = FailsOn {
+        inner: ReplayTransport::new(exchanges),
+        command: "(never)",
+        sent: Vec::new(),
+    };
+    let mut elm = Elm::new(transport).with_recorder(Recorder::new(FailsAt {
+        trigger: "> ATCRA 7E8",
+        written: String::new(),
+        failed: false,
+    }));
+    let err = capture::run(&mut elm, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("disk full"), "{err}");
+
+    let transport = elm.into_transport();
+    assert_eq!(transport.inner.remaining(), 0);
+    assert_eq!(
+        transport.sent[transport.sent.len() - 3..],
+        ["ATCRA 7E8", "ATAR", "ATSH 7DF"]
+    );
+}

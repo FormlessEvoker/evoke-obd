@@ -13,7 +13,7 @@
 //! !
 //! ```
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -79,22 +79,28 @@ pub fn parse(text: &str) -> Result<Vec<Exchange>, TranscriptError> {
     Ok(out)
 }
 
-/// Appends exchanges to a transcript file as they happen.
+/// Appends exchanges to a transcript as they happen.
 pub struct Recorder {
-    out: File,
+    out: Box<dyn Write + Send>,
 }
 
 impl Recorder {
+    /// Records to any writer. For files, use [`Recorder::append`] or
+    /// [`Recorder::create_new`].
+    pub fn new(out: impl Write + Send + 'static) -> Self {
+        Self { out: Box::new(out) }
+    }
+
     /// Opens `path` for appending (never truncates an existing recording).
     pub fn append(path: &Path) -> io::Result<Self> {
         let out = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self { out })
+        Ok(Self::new(out))
     }
 
     /// Creates `path`, failing if it already exists (never overwrites a recording).
     pub fn create_new(path: &Path) -> io::Result<Self> {
         let out = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Ok(Self { out })
+        Ok(Self::new(out))
     }
 
     /// Writes `text` as `#` comment lines (one per line of `text`); the parser skips them.

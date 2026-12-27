@@ -4,7 +4,10 @@
 //! - [`transport`]: moves bytes. Real serial port, or a replayed [`transcript`].
 //! - [`adapter`]: speaks the ELM327 AT command set (plus STN `ST` extensions) over a transport.
 //! - (later) `obd`: OBD-II modes / PIDs / DTCs on top of the adapter.
+//!
+//! [`capture`] records labelled transcripts from a real vehicle using the adapter layer.
 
 pub mod adapter;
+pub mod capture;
 pub mod transcript;
 pub mod transport;

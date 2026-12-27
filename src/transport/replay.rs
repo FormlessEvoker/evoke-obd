@@ -8,6 +8,9 @@ use crate::transcript::Exchange;
 ///
 /// Each command written must match the next recorded command (case-insensitive),
 /// otherwise the write fails — so tests catch any change in what we send.
+///
+/// A timed-out exchange plays back its partial response with no `>` prompt, so the
+/// caller times out again; `clear_input` then discards it, as a serial port would.
 pub struct ReplayTransport {
     exchanges: VecDeque<Exchange>,
     pending_cmd: Vec<u8>,
@@ -53,7 +56,9 @@ impl Transport for ReplayTransport {
                 ));
             }
             self.output.extend(next.response.as_bytes());
-            self.output.push_back(b'>');
+            if !next.timed_out {
+                self.output.push_back(b'>');
+            }
         }
         Ok(())
     }
@@ -64,5 +69,10 @@ impl Transport for ReplayTransport {
             *slot = b;
         }
         Ok(n)
+    }
+
+    fn clear_input(&mut self) -> io::Result<()> {
+        self.output.clear();
+        Ok(())
     }
 }

@@ -12,6 +12,10 @@ pub use response::{AdapterError, Response};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What [`Elm::init`] sends: reset, then the settings, which must each answer `OK`.
+pub const INIT_RESET: &str = "ATZ";
+pub const INIT_SETTINGS: [&str; 4] = ["ATE0", "ATL0", "ATS1", "ATH0"];
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error("I/O error: {0}")]
@@ -63,7 +67,17 @@ impl<T: Transport> Elm<T> {
         self
     }
 
+    /// Write a `#` comment into the transcript, if recording. No-op otherwise.
+    pub fn annotate(&mut self, text: &str) -> io::Result<()> {
+        match &mut self.recorder {
+            Some(rec) => rec.comment(text),
+            None => Ok(()),
+        }
+    }
+
     /// Send one command and return everything before the `>` prompt, unparsed.
+    ///
+    /// Recorded either way: a timeout is recorded with its partial response.
     pub fn send_raw(&mut self, command: &str) -> Result<String, CommandError> {
         let command = command.trim();
         self.transport.clear_input()?;
@@ -82,9 +96,11 @@ impl<T: Transport> Elm<T> {
                 break;
             }
             if Instant::now() >= deadline {
+                let partial = String::from_utf8_lossy(&buf).into_owned();
+                self.record(command, &partial, true)?;
                 return Err(CommandError::Timeout {
                     timeout: self.timeout,
-                    partial: String::from_utf8_lossy(&buf).into_owned(),
+                    partial,
                 });
             }
             if n == 0 {
@@ -95,13 +111,19 @@ impl<T: Transport> Elm<T> {
         // Some adapters emit stray NULs (notably around resets).
         buf.retain(|&b| b != 0);
         let response = String::from_utf8_lossy(&buf).into_owned();
-        if let Some(rec) = &mut self.recorder {
-            rec.record(&Exchange {
-                command: command.to_string(),
-                response: response.clone(),
-            })?;
-        }
+        self.record(command, &response, false)?;
         Ok(response)
+    }
+
+    fn record(&mut self, command: &str, response: &str, timed_out: bool) -> io::Result<()> {
+        match &mut self.recorder {
+            Some(rec) => rec.record(&Exchange {
+                command: command.to_string(),
+                response: response.to_string(),
+                timed_out,
+            }),
+            None => Ok(()),
+        }
     }
 
     pub fn command(&mut self, command: &str) -> Result<Response, CommandError> {
@@ -134,8 +156,8 @@ impl<T: Transport> Elm<T> {
     /// Reset and put the adapter in a predictable state:
     /// echo off, linefeeds off, spaces on, headers off.
     pub fn init(&mut self) -> Result<(), CommandError> {
-        self.send_raw("ATZ")?;
-        for cmd in ["ATE0", "ATL0", "ATS1", "ATH0"] {
+        self.send_raw(INIT_RESET)?;
+        for cmd in INIT_SETTINGS {
             self.expect_ok(cmd)?;
         }
         Ok(())

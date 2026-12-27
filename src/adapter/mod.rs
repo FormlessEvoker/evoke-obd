@@ -72,6 +72,8 @@ impl<T: Transport> Elm<T> {
     }
 
     /// Send one command and return everything before the `>` prompt, unparsed.
+    ///
+    /// Recorded either way: a timeout is recorded with its partial response.
     pub fn send_raw(&mut self, command: &str) -> Result<String, CommandError> {
         let command = command.trim();
         self.transport.clear_input()?;
@@ -90,9 +92,11 @@ impl<T: Transport> Elm<T> {
                 break;
             }
             if Instant::now() >= deadline {
+                let partial = String::from_utf8_lossy(&buf).into_owned();
+                self.record(command, &partial, true)?;
                 return Err(CommandError::Timeout {
                     timeout: self.timeout,
-                    partial: String::from_utf8_lossy(&buf).into_owned(),
+                    partial,
                 });
             }
             if n == 0 {
@@ -103,13 +107,19 @@ impl<T: Transport> Elm<T> {
         // Some adapters emit stray NULs (notably around resets).
         buf.retain(|&b| b != 0);
         let response = String::from_utf8_lossy(&buf).into_owned();
-        if let Some(rec) = &mut self.recorder {
-            rec.record(&Exchange {
-                command: command.to_string(),
-                response: response.clone(),
-            })?;
-        }
+        self.record(command, &response, false)?;
         Ok(response)
+    }
+
+    fn record(&mut self, command: &str, response: &str, timed_out: bool) -> io::Result<()> {
+        match &mut self.recorder {
+            Some(rec) => rec.record(&Exchange {
+                command: command.to_string(),
+                response: response.to_string(),
+                timed_out,
+            }),
+            None => Ok(()),
+        }
     }
 
     pub fn command(&mut self, command: &str) -> Result<Response, CommandError> {

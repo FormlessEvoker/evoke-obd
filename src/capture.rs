@@ -4,6 +4,7 @@
 //! sends mode `04` (clear DTCs), which also resets readiness monitors.
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -13,8 +14,10 @@ use jiff::ZonedDateTime;
 use crate::adapter::{AdapterInfo, CommandError, Elm, Response};
 use crate::transport::Transport;
 
-/// Bumped when the header fields or the command plan change shape.
-pub const FORMAT_VERSION: u32 = 1;
+/// Bumped when the header fields, the command plan or the transcript lines change shape.
+///
+/// 2: timeouts are recorded as `!` lines (format 1 only wrote a `# timeout:` comment).
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Ignition state, as declared by the person running the capture (never inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,21 +219,36 @@ pub fn finalize(tmp: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<
         };
         let target = dir.join(name);
         // A hard link fails atomically if the target exists; rename would replace it.
-        match std::fs::hard_link(tmp, &target) {
+        let linked = match fs::hard_link(tmp, &target) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                // Filesystem without hard links (e.g. exFAT).
+                copy_new(tmp, &target)
+            }
+            other => other,
+        };
+        match linked {
             Ok(()) => {
-                std::fs::remove_file(tmp)?;
+                fs::remove_file(tmp)?;
                 return Ok(target);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            // Filesystem without hard links (e.g. exFAT): check, then rename.
-            Err(_) if !target.exists() => {
-                std::fs::rename(tmp, &target)?;
-                return Ok(target);
-            }
-            Err(_) => continue,
+            Err(e) => return Err(e),
         }
     }
     unreachable!("ran out of suffixes")
+}
+
+/// Copy `from` to a new file `to`, failing with `AlreadyExists` if `to` exists (checked
+/// atomically by the create). On failure `to` is removed and `from` is untouched.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut src = File::open(from)?;
+    let mut out = OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = io::copy(&mut src, &mut out).and_then(|_| out.sync_all());
+    if copied.is_err() {
+        drop(out);
+        let _ = fs::remove_file(to);
+    }
+    copied
 }
 
 /// One titled group of commands in a capture.
@@ -238,6 +256,10 @@ pub fn finalize(tmp: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<
 pub struct Section {
     pub title: &'static str,
     pub commands: &'static [&'static str],
+    /// Sent after `commands` to undo adapter state they set. If the section fails
+    /// partway, these are still attempted (best effort) before the error is returned,
+    /// so the state doesn't leak into a later session that skips `ATZ`.
+    pub restore: &'static [&'static str],
 }
 
 /// The fixed command sequence a capture sends after `init()`.
@@ -245,30 +267,25 @@ pub const PLAN: &[Section] = &[
     Section {
         title: "identity",
         commands: &["ATI", "STI", "ATRV"],
+        restore: &[],
     },
     Section {
         title: "protocol, headers on",
         commands: &["ATH1", "ATSP0", "0100", "ATDP"],
+        restore: &[],
     },
     Section {
         title: "functional queries (all ECUs)",
         commands: &[
             "0120", "0140", "0160", "0101", "03", "07", "0902", "0904", "010C", "010D", "0105",
         ],
+        restore: &[],
     },
     Section {
         title: "targeted query: engine ECU 7E0, replies from 7E8 only",
-        // ATAR drops the receive filter; ATSH 7DF restores the functional address so
-        // adapter state doesn't leak into a later session that skips ATZ.
-        commands: &[
-            "ATSH 7E0",
-            "ATCRA 7E8",
-            "0902",
-            "0101",
-            "03",
-            "ATAR",
-            "ATSH 7DF",
-        ],
+        commands: &["ATSH 7E0", "ATCRA 7E8", "0902", "0101", "03"],
+        // ATAR drops the receive filter; ATSH 7DF restores the functional address.
+        restore: &["ATAR", "ATSH 7DF"],
     },
 ];
 
@@ -280,8 +297,8 @@ pub enum Event<'a> {
         command: &'a str,
         response: &'a Response,
     },
-    /// The adapter gave no prompt in time. Nothing is recorded for the command except a
-    /// `# timeout:` comment, and the capture continues.
+    /// The adapter gave no prompt in time. The transcript gets a `!` line with the
+    /// partial response, and the capture continues.
     Timeout {
         command: &'a str,
         partial: &'a str,
@@ -300,11 +317,12 @@ pub struct Summary {
 }
 
 /// Run `init()` and then every command in [`PLAN`], annotating the transcript with
-/// section markers, the adapter identity and any timeouts.
+/// section markers and the adapter identity.
 ///
 /// Adapter replies such as `NO DATA` or `UNABLE TO CONNECT` are data, not failures.
-/// Timeouts are noted and skipped. `init()` failing, or an I/O error, ends the capture
-/// with `Err`; whatever was recorded until then stays in the transcript.
+/// Timeouts are recorded and skipped. `init()` failing, or an I/O error, ends the capture
+/// with `Err` (after attempting the failed section's [`Section::restore`] commands);
+/// whatever was recorded until then stays in the transcript.
 pub fn run<T: Transport>(
     elm: &mut Elm<T>,
     mut on_event: impl FnMut(Event),
@@ -317,48 +335,73 @@ pub fn run<T: Transport>(
 
     for section in PLAN {
         on_event(Event::Section(section.title));
-        elm.annotate(&format!("--- {} ---", section.title))?;
-        let mut elm_id = None;
-        let mut stn_id = None;
-        for &command in section.commands {
-            let response = match elm.command(command) {
-                Ok(r) => r,
-                Err(CommandError::Timeout { partial, .. }) => {
-                    elm.annotate(&format!("timeout: {command} (partial: {partial:?})"))?;
-                    on_event(Event::Timeout {
-                        command,
-                        partial: &partial,
-                    });
-                    summary.timeouts.push(command.to_string());
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            summary.answered += 1;
-            if let Response::Text(lines) = &response {
-                match command {
-                    "ATI" => elm_id = lines.first().cloned(),
-                    "STI" => stn_id = lines.first().cloned(),
-                    "0100" if summary.responders.is_empty() => {
-                        summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
-                    }
-                    _ => {}
-                }
-            }
-            on_event(Event::Sent {
-                command,
-                response: &response,
-            });
-        }
-        if let Some(elm_id) = elm_id {
-            elm.annotate(&format!(
-                "adapter: {elm_id} / {}",
-                stn_id.as_deref().unwrap_or("not STN")
-            ))?;
-            summary.adapter = Some(AdapterInfo { elm_id, stn_id });
+        if let Err(e) = run_section(elm, section, &mut summary, &mut on_event) {
+            restore_after_error(elm, section.restore);
+            return Err(e);
         }
     }
     Ok(summary)
+}
+
+fn run_section<T: Transport>(
+    elm: &mut Elm<T>,
+    section: &Section,
+    summary: &mut Summary,
+    on_event: &mut impl FnMut(Event),
+) -> Result<(), CommandError> {
+    elm.annotate(&format!("--- {} ---", section.title))?;
+    let mut elm_id = None;
+    let mut stn_id = None;
+    for &command in section.commands.iter().chain(section.restore) {
+        let response = match elm.command(command) {
+            Ok(r) => r,
+            Err(CommandError::Timeout { partial, .. }) => {
+                on_event(Event::Timeout {
+                    command,
+                    partial: &partial,
+                });
+                summary.timeouts.push(command.to_string());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        summary.answered += 1;
+        if let Response::Text(lines) = &response {
+            match command {
+                "ATI" => elm_id = lines.first().cloned(),
+                "STI" => stn_id = lines.first().cloned(),
+                "0100" if summary.responders.is_empty() => {
+                    summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
+                }
+                _ => {}
+            }
+        }
+        on_event(Event::Sent {
+            command,
+            response: &response,
+        });
+    }
+    if let Some(elm_id) = elm_id {
+        elm.annotate(&format!(
+            "adapter: {elm_id} / {}",
+            stn_id.as_deref().unwrap_or("not STN")
+        ))?;
+        summary.adapter = Some(AdapterInfo { elm_id, stn_id });
+    }
+    Ok(())
+}
+
+/// Best effort: send every command and ignore the results, so the original error is the
+/// one reported. A recorder failure doesn't stop this: `send_raw` records only after the
+/// adapter has answered, so the command has still been applied.
+fn restore_after_error<T: Transport>(elm: &mut Elm<T>, commands: &[&str]) {
+    if commands.is_empty() {
+        return;
+    }
+    let _ = elm.annotate("restoring adapter state after the error");
+    for command in commands {
+        let _ = elm.command(command);
+    }
 }
 
 /// The header of a headers-on `41 00` line: `7E8 06 41 00 ...` gives `7E8`, a 29-bit
@@ -461,6 +504,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The fallback for filesystems without hard links.
+    #[test]
+    fn copy_new_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("evoke-obd-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, "new").unwrap();
+        copy_new(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+
+        std::fs::write(&src, "newer").unwrap();
+        let err = copy_new(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+        assert!(src.exists(), "source kept on failure");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn responder_ids() {
         assert_eq!(
@@ -477,7 +539,7 @@ mod tests {
 
     fn obd_commands() -> impl Iterator<Item = &'static str> {
         PLAN.iter()
-            .flat_map(|s| s.commands.iter().copied())
+            .flat_map(|s| s.commands.iter().chain(s.restore).copied())
             .filter(|c| !c.starts_with("AT") && !c.starts_with("ST"))
     }
 
@@ -494,7 +556,15 @@ mod tests {
 
     #[test]
     fn plan_restores_functional_addressing() {
-        let all: Vec<_> = PLAN.iter().flat_map(|s| s.commands.iter()).collect();
-        assert_eq!(all[all.len() - 2..], [&"ATAR", &"ATSH 7DF"]);
+        assert!(PLAN.iter().any(|s| !s.restore.is_empty()));
+        for s in PLAN {
+            let targets = s
+                .commands
+                .iter()
+                .any(|c| c.starts_with("ATSH") || c.starts_with("ATCRA"));
+            if targets {
+                assert_eq!(s.restore, ["ATAR", "ATSH 7DF"], "{}", s.title);
+            }
+        }
     }
 }

@@ -113,10 +113,22 @@ fn timeout_is_noted_and_capture_continues() {
     assert_eq!(timeouts, 1);
     assert_eq!(elm.into_transport().inner.remaining(), 0);
     let text = std::fs::read_to_string(&out).unwrap();
-    assert!(text.contains("# timeout: 0904 (partial: \"\")\n"), "{text}");
+    assert!(text.contains("> 0904\n! \n"), "{text}");
     let recorded = transcript::parse(&text).unwrap();
-    assert_eq!(recorded.len(), fixture().len() - 1);
-    assert!(recorded.iter().all(|ex| ex.command != "0904"));
+    assert_eq!(recorded.len(), fixture().len());
+    let timed_out: Vec<_> = recorded.iter().filter(|ex| ex.timed_out).collect();
+    assert_eq!(timed_out.len(), 1);
+    assert_eq!(timed_out[0].command, "0904");
+
+    // The generated transcript replays through the same plan, timeout included.
+    let again = scratch("timeout-replayed.txt");
+    let mut elm = Elm::new(ReplayTransport::new(recorded))
+        .with_timeout(Duration::from_millis(20))
+        .with_recorder(Recorder::create_new(&again).unwrap());
+    let summary = capture::run(&mut elm, |_| {}).unwrap();
+    assert_eq!(summary.timeouts, ["0904"]);
+    assert_eq!(elm.into_transport().remaining(), 0);
+    assert_eq!(std::fs::read_to_string(&again).unwrap(), text);
 }
 
 #[test]
@@ -126,4 +138,66 @@ fn transport_failure_ends_the_capture() {
     let mut elm = Elm::new(ReplayTransport::new(short));
     let err = capture::run(&mut elm, |_| {}).unwrap_err();
     assert!(matches!(err, CommandError::Io(_)), "{err}");
+}
+
+/// Replays a transcript, but the write of one command fails after the adapter has
+/// received it (its recorded exchange is consumed and its reply discarded).
+struct FailsOn {
+    inner: ReplayTransport,
+    command: &'static str,
+    sent: Vec<String>,
+}
+
+impl Transport for FailsOn {
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        let cmd = String::from_utf8_lossy(data.trim_ascii()).into_owned();
+        self.inner.write_all(data)?;
+        self.sent.push(cmd.clone());
+        if cmd == self.command {
+            self.inner.clear_input()?;
+            return Err(io::Error::other("link dropped"));
+        }
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn failure_in_targeted_section_still_restores_addressing() {
+    // The adapter accepts `ATSH 7E0`, then the link fails on `ATCRA 7E8`: the targeted
+    // queries are skipped but `ATAR` and `ATSH 7DF` must still be sent.
+    let mut exchanges = fixture();
+    let at = exchanges
+        .iter()
+        .position(|ex| ex.command == "ATCRA 7E8")
+        .unwrap();
+    let skipped: Vec<_> = exchanges
+        .drain(at + 1..at + 4)
+        .map(|ex| ex.command)
+        .collect();
+    assert_eq!(skipped, ["0902", "0101", "03"]);
+
+    let out = scratch("restore.txt");
+    let transport = FailsOn {
+        inner: ReplayTransport::new(exchanges),
+        command: "ATCRA 7E8",
+        sent: Vec::new(),
+    };
+    let mut elm = Elm::new(transport).with_recorder(Recorder::create_new(&out).unwrap());
+    let err = capture::run(&mut elm, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("link dropped"), "{err}");
+
+    let transport = elm.into_transport();
+    assert_eq!(transport.inner.remaining(), 0);
+    assert_eq!(
+        transport.sent[transport.sent.len() - 3..],
+        ["ATCRA 7E8", "ATAR", "ATSH 7DF"]
+    );
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        text.contains("# restoring adapter state after the error\n> ATAR\n"),
+        "{text}"
+    );
 }

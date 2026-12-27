@@ -164,9 +164,11 @@ The prompt tells the person to put the car in that state and press Enter.
    (adapter state persists across sessions, see finding 5). This shows whether the
    engine ECU can be queried alone, which sidesteps interleaving entirely.
 
-A command that times out is not recorded as an exchange (`send_raw` returns the error
-before recording). The capture writes a `# timeout: <cmd> (partial: "...")` comment,
-warns and continues. `init()` failing or an I/O error ends the run as `-partial`.
+A command that times out is recorded as a `!` line holding the partial response
+(capture format 2; format 1 only wrote a `# timeout:` comment, so its timeouts can't be
+replayed). The capture warns and continues, and replaying the transcript reproduces the
+timeout. `init()` failing or an I/O error ends the run as `-partial`; if that happens in
+the targeted section, `ATAR` and `ATSH 7DF` are still attempted first.
 
 Ctrl-C is not handled: an interrupted run leaves its `.tmp-*` file, and the next
 `capture` lists any such leftovers when it starts.

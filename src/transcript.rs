@@ -2,12 +2,15 @@
 //!
 //! One exchange per `>` / `<` line pair. The response is everything the adapter sent
 //! before its `>` prompt, with `\r`, `\n` and `\\` escaped so it fits on one line and
-//! round-trips byte-for-byte.
+//! round-trips byte-for-byte. A command that got no prompt before the timeout has a `!`
+//! line instead, holding whatever partial response arrived (often nothing).
 //!
 //! ```text
 //! # comments and blank lines are ignored
 //! > ATI
 //! < ELM327 v1.4b\r\r
+//! > 0904
+//! !
 //! ```
 
 use std::fs::{File, OpenOptions};
@@ -17,7 +20,10 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exchange {
     pub command: String,
+    /// Everything before the `>` prompt or, if `timed_out`, everything that arrived.
     pub response: String,
+    /// No `>` prompt arrived before the timeout.
+    pub timed_out: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +56,7 @@ pub fn parse(text: &str) -> Result<Vec<Exchange>, TranscriptError> {
                 return Err(err(n, "command without a response"));
             }
             pending = Some(cmd.trim().to_string());
-        } else if let Some(resp) = line.strip_prefix('<') {
+        } else if let Some(resp) = line.strip_prefix('<').or_else(|| line.strip_prefix('!')) {
             let command = pending
                 .take()
                 .ok_or_else(|| err(n, "response without a command"))?;
@@ -58,9 +64,10 @@ pub fn parse(text: &str) -> Result<Vec<Exchange>, TranscriptError> {
             out.push(Exchange {
                 command,
                 response: unescape(resp),
+                timed_out: line.starts_with('!'),
             });
         } else {
-            return Err(err(n, "expected a line starting with '>', '<' or '#'"));
+            return Err(err(n, "expected a line starting with '>', '<', '!' or '#'"));
         }
     }
     if pending.is_some() {
@@ -103,8 +110,9 @@ impl Recorder {
     }
 
     pub fn record(&mut self, ex: &Exchange) -> io::Result<()> {
+        let marker = if ex.timed_out { '!' } else { '<' };
         writeln!(self.out, "> {}", ex.command)?;
-        writeln!(self.out, "< {}", escape(&ex.response))?;
+        writeln!(self.out, "{marker} {}", escape(&ex.response))?;
         self.out.flush()
     }
 }
@@ -175,6 +183,7 @@ mod tests {
             rec.record(&Exchange {
                 command: "ATI".into(),
                 response: "ELM327 v1.4b\r\r".into(),
+                timed_out: false,
             })
             .unwrap();
         }
@@ -186,8 +195,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_timeouts() {
+        let ex = parse("> 0904\n!\n> 010C\n! 41 0C\\r\n").unwrap();
+        assert_eq!(ex.len(), 2);
+        assert!(ex.iter().all(|e| e.timed_out));
+        assert_eq!(ex[0].response, "");
+        assert_eq!(ex[1].response, "41 0C\r");
+    }
+
+    #[test]
     fn rejects_orphans() {
         assert!(parse("< OK\n").is_err());
+        assert!(parse("!\n").is_err());
         assert!(parse("> ATI\n> ATRV\n").is_err());
         assert!(parse("> ATI\n").is_err());
     }

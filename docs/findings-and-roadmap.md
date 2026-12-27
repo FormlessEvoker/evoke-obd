@@ -215,20 +215,25 @@ promotion into `tests/fixtures/`, and inferring the scenario from the data.
 
 Build against the real transcripts, in this order:
 
-1. Mode 01 request/response framing: check the `41 <pid>` echo, handle `NO DATA`, return a
-   list of per-ECU responses (using headers to attribute them; order is not stable,
-   finding 13).
+1. Response framing: check the `41 <pid>` echo, handle `NO DATA`, return a list of per-ECU
+   responses (using headers to attribute them; order is not stable, finding 13). Include
+   ISO-TP multi-frame reassembly keyed by CAN ID and cut to the first-frame length
+   (finding 15); steps 4 to 6 all need it.
 2. Supported-PID discovery by chaining `0100`/`0120`/... bitmasks, per ECU (finding 14).
 3. A few decoders: RPM, speed, coolant temperature, engine load, throttle, intake air temp.
    When several ECUs answer a PID, prefer the engine ECU (finding 17).
 4. Mode 03/07 DTC parsing into `P`/`C`/`B`/`U` codes, including the CAN count byte
-   (finding 16), plus the count and MIL bit from `0101`. Report which ECUs answered so
-   that a partial responder set is visible. If 7E8 is missing, query 7E0 directly and
-   report "engine ECU not responding" rather than "no codes" (finding 11).
-5. Mode 09 VIN and calibration IDs, with ISO-TP multi-frame reassembly keyed by CAN ID and
-   cut to the first-frame length (finding 15).
-6. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
-   `capture_engine_running.txt`, plus a de-identified key-off capture, and retire `synthetic_elm327_info.txt` from `tests/replay.rs`.
+   (finding 16), plus the count and MIL bit from `0101`. Three or more codes make a
+   multi-frame reply. Report which ECUs answered so that a partial responder set is
+   visible. If 7E8 is missing, query 7E0 directly and report "engine ECU not responding"
+   rather than "no codes" (finding 11).
+5. Mode 06 misfire counts per cylinder (MIDs `A2` onward, TIDs `0B` and `0C`; findings 20
+   to 22). General mode 06 decoding is left for later: it needs the full unit and scaling
+   table, and many test IDs are manufacturer-specific.
+6. Mode 09 VIN and calibration IDs.
+7. Base the OBD tests on `capture_key_on_engine_off.txt` (format 1, no mode 06) and
+   `capture_engine_running.txt`, plus a de-identified key-off capture, and retire
+   `synthetic_elm327_info.txt` from `tests/replay.rs`.
 
 ## 6. Possible future work
 

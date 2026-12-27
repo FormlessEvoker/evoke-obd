@@ -19,9 +19,9 @@ Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handlin
 `tests/capture.rs` replays a de-identified real capture; `tests/replay.rs` still uses
 the synthetic `synthetic_elm327_info.txt`.
 
-**Direction (revised 2026-12-27).** The long-term goal is a collector that runs unattended
-in the car and logs OBD data over months, to study trends. Section 5 has the overall plan
-and the order of the phases.
+**Direction (revised 2026-12-27).** The long-term goal is to log OBD data over months, to
+study trends. The first version is plugged in for each drive; one that stays installed in
+the car may follow. Section 5 has the overall plan and the order of the phases.
 
 ## 2. What the first real captures showed
 
@@ -220,19 +220,21 @@ promotion into `tests/fixtures/`, and inferring the scenario from the data.
 | Phase | Outcome | Status |
 |---|---|---|
 | 1. Capture | Labelled snapshots (section 4) | Done |
-| 2. Minimal logger | `evoke-obd log` saves timed raw replies (section 6) | Next |
-| 3. Unattended collector | Runs headless on a Raspberry Pi in the car (section 7) | |
+| 2. Plug-in logger | Plug in a Raspberry Pi for a drive and it logs timed raw replies (section 6) | Next |
+| 3. Permanent install | The Pi and adapter stay in the car (section 7) | Optional |
 | 4. Decoding and trends | OBD layer, then analysis of logged drives (section 8) | |
 | 5. Hold-up power | Rides through cranking, shuts down cleanly (section 9) | |
 | 6. Upload and home server | Automatic transfer and storage (section 9) | Needs a server |
 
-Phase 4 can overlap with 2 and 3.
+Phase 4 can overlap with phase 2 and doesn't depend on phase 3. Phase 5 mainly matters for a
+permanent install.
 
-**Why logging comes before decoding.** Raw replies stored with their request and timing can
-be decoded later, and decoded again if a decoder turns out to be wrong. The current
-vehicle is due for an engine replacement, so data from the present engine can't be
-collected afterwards. The cost is no readable output at first, and the signals to log have
-to be chosen up front.
+**Why logging comes before decoding.** Raw replies stored with their request and timing
+can be decoded later, and decoded again if a decoder turns out to be wrong. The current
+vehicle is due for an engine replacement on an unknown date, and data from the present
+engine can't be collected afterwards, so basic logging should start as soon as possible.
+The cost is no readable output at first, and the signals to log have to be chosen up
+front.
 
 **Principles.**
 - The car comes first. The logger sends only read requests from a fixed allowlist, never
@@ -251,7 +253,22 @@ to be chosen up front.
   solving a current problem. A NIF was rejected because a native crash can take down the
   whole VM. Elixir remains an option for the home server.
 
-## 6. Phase 2: minimal logger
+## 6. Phase 2: plug-in logger
+
+The Pi and adapter are connected for a drive and removed after parking. Compared with a
+permanent install, this avoids battery drain and heat while parked, and voltage dips during
+cranking. The cost is missed cold starts, some unlogged drives and wear on the OBD
+connector (a short extension cable can take the wear). Logging the same regular route is
+more useful for trends than logging occasional random ones.
+
+**Routine.** Only while parked, with cables clear of the pedals:
+1. Start the engine, plug in the adapter, then power the Pi.
+2. Wait for the status light before driving off.
+3. After parking, unplug the Pi, then the adapter.
+
+Unplugging is still an abrupt power cut, so crash-safe writes are required from the start.
+
+**Build order.**
 
 1. Fix late replies after a timeout. Input is cleared before each command, but a reply that
    arrives after that could still be recorded against the next command. Likely fix: after a
@@ -264,7 +281,23 @@ to be chosen up front.
 3. Storage in SQLite, using small, fully synced transactions so that a power cut loses only
    the last few seconds. Each sample holds the request, raw reply or timeout, a boot ID,
    monotonic time and wall-clock time. Each run also records the tool version and adapter.
-4. Try it on a laptop first, then by hand on the Pi.
+4. Try it in the car on a laptop. This needs neither the Pi nor a clock module, so it is the
+   quickest way to start collecting data from the current engine.
+5. Move to a Raspberry Pi 3B on Raspberry Pi OS Lite, with the adapter on USB. A systemd
+   service starts at boot, waits for the adapter and engine ECU, begins logging by itself,
+   and restarts after a crash.
+6. Status light, on the Pi's own LED if practical. It must mean "samples are being saved",
+   not just "powered on".
+7. Add a clock module. The Pi 3B has no battery-backed clock and boots offline in the car.
+   Prefer a DS3231 board made for a non-rechargeable coin cell; it draws nothing from the
+   car while parked. Samples are still ordered by boot and monotonic time. Drives logged
+   before the module is fitted need their dates noted by hand.
+
+**Getting data off.** Bring the Pi indoors, let it join the home network and copy over SSH.
+It must therefore boot normally with no adapter attached.
+
+**Tests.** Extend replay with a simulated adapter that can delay, disconnect and go silent.
+Cut the Pi's power repeatedly on the bench.
 
 Proposed signals. The engine ECU's masks in `capture_engine_running.txt` list all of these
 mode 01 PIDs. The intervals are starting points:
@@ -279,26 +312,20 @@ mode 01 PIDs. The intervals are starting points:
 Together these come to about 5 requests per second, the top of the starting range. If that
 proves too fast, lengthen the intervals or drop signals.
 
-## 7. Phase 3: unattended collector
+## 7. Phase 3: permanent install (optional)
 
-Target: Raspberry Pi 3B on Raspberry Pi OS Lite with the adapter on USB, powered from a
-socket that switches off with the ignition.
+Only worth doing if plugging in for each drive becomes a nuisance. The Pi would be powered
+from a socket that switches off with the ignition, and the adapter would stay connected.
 
-- Start on boot under systemd and restart after a crash.
-- Wait and retry when the adapter is missing or unplugged, or when the engine ECU is asleep.
+- Check the adapter's sleep current first. The OBD port usually stays live with the
+  ignition off, and the resting battery voltage already looks low (finding 19).
+- Recover without help from anything a person would otherwise fix by replugging.
 - Protect the SD card: read-only system partition if practical, with the log on its own
-  partition. Test by cutting power repeatedly on the bench.
-- Time: the Pi has no battery-backed clock and usually boots offline. Order samples by boot
-  and monotonic time. A small clock module is recommended, since trends over months need
-  reliable dates.
-- Getting data off, first version: bring the Pi indoors, let it join the home network and
-  copy over SSH. It must therefore boot normally with no adapter attached. A Wi-Fi hotspot
-  or automatic copy to a USB stick are later options.
-- Known limit: the start of each drive is missed while the Pi boots, and cranking may
+  partition.
+- Check heat ratings for the Pi, SD card and clock battery, and keep them out of the sun.
+- Get data off without removing the Pi: a Wi-Fi hotspot or an automatic copy to a USB stick.
+- Known limits: the start of each drive is missed while the Pi boots, and cranking may
   briefly cut its power.
-- Check the adapter's sleep current, since it stays plugged in when the Pi loses power and
-  the resting battery voltage already looks low (finding 19).
-- Tests: extend replay with a simulated adapter that can delay, disconnect and go silent.
 
 ## 8. Phase 4: decoding and trends
 
@@ -364,9 +391,7 @@ power would widen the window after a drive. The server's design is open until on
 
 ## 11. Open questions
 
-- When the engine replacement happens, and so how soon phase 2 needs to be collecting data.
-- Whether to add a clock module in phase 3. Without one, drives stay in order but their
-  dates may be wrong.
+- Whether a permanent install is worth it once plugging in for each drive has been tried.
 - What polling rate the adapter and engine ECU sustain without errors.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
   can be tied to driving conditions.

@@ -11,6 +11,9 @@ use crate::adapter::Response;
 /// The most live signals one CAN request can ask for.
 pub const MAX_COMBINED: usize = 6;
 
+/// The freeze-frame item with the code that stored the frame, or zero if there is none.
+pub const FREEZE_FRAME_CODE: u8 = 0x02;
+
 /// OBD-II services that list what they support. All of them only read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -153,6 +156,34 @@ impl Support {
         of_service.flat_map(|(_, ids)| ids).copied().collect()
     }
 
+    /// Whether `reply`, to [`FREEZE_FRAME_CODE`], shows that no ECU has a freeze frame.
+    ///
+    /// Every ECU that lists freeze-frame data has to say so. `false` if one is missing, a
+    /// line can't be read, or it isn't known which ECUs to expect.
+    pub fn no_freeze_frame(&self, reply: &Response) -> bool {
+        let service = Service::FreezeFrame;
+        let mask_lost = self.unknown.iter().any(|r| r.0.starts_with("02"));
+        let expected: BTreeSet<&str> = self
+            .ids
+            .keys()
+            .filter(|(s, _)| *s == service)
+            .map(|(_, ecu)| ecu.as_str())
+            .collect();
+        let Response::Text(lines) = reply else {
+            return false;
+        };
+        let empty: Option<Vec<String>> = lines
+            .iter()
+            .map(|l| {
+                let (ecu, data) = parse_reply(service, FREEZE_FRAME_CODE, l)?;
+                (data == [0, 0]).then_some(ecu)
+            })
+            .collect();
+        !mask_lost
+            && !expected.is_empty()
+            && empty.is_some_and(|ecus| expected.iter().all(|e| ecus.iter().any(|x| x == e)))
+    }
+
     /// What one ECU supports.
     pub fn ids_of(&self, service: Service, ecu: &str) -> BTreeSet<u8> {
         let ids = self.ids.get(&(service, ecu.to_string()));
@@ -163,6 +194,12 @@ impl Support {
 /// The ECU and mask in a line such as `7E8 06 41 00 BE 3F A8 13` or, with 29-bit IDs,
 /// `18 DA F1 10 06 41 00 BE 3F A8 13`. `None` for anything else.
 fn parse_mask(service: Service, base: u8, line: &str) -> Option<(String, u32)> {
+    let (ecu, mask) = parse_reply(service, base, line)?;
+    Some((ecu, u32::from_be_bytes(mask.try_into().ok()?)))
+}
+
+/// The ECU and the data in a single-frame reply to a request for `id`.
+fn parse_reply(service: Service, id: u8, line: &str) -> Option<(String, Vec<u8>)> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let header = match tokens.first()?.len() {
         3 => 1,
@@ -174,12 +211,12 @@ fn parse_mask(service: Service, base: u8, line: &str) -> Option<(String, u32)> {
     let frame: Vec<u8> = frame.iter().map(hex).collect::<Option<_>>()?;
     let (&length, data) = frame.split_first()?;
     let answer: &[u8] = match service {
-        Service::FreezeFrame => &[0x42, base, 0x00],
-        _ => &[service.mode() + 0x40, base],
+        Service::FreezeFrame => &[0x42, id, 0x00],
+        _ => &[service.mode() + 0x40, id],
     };
     // Unused bytes may follow.
-    let mask = data.get(..usize::from(length))?.strip_prefix(answer)?;
-    Some((header.join(" "), u32::from_be_bytes(mask.try_into().ok()?)))
+    let data = data.get(..usize::from(length))?.strip_prefix(answer)?;
+    Some((header.join(" "), data.to_vec()))
 }
 
 #[cfg(test)]
@@ -285,6 +322,31 @@ mod tests {
         ] {
             assert_eq!(parse(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_missing_freeze_frame_has_to_be_certain() {
+        let masks = |lines: &'static [&'static str]| {
+            discover(Service::FreezeFrame, move |_| Some(text(lines))).0
+        };
+        let both = masks(&["7E8 07 42 00 00 7F 9F 88 82", "7E9 07 42 00 00 58 1A 80 02"]);
+        let (e8, e9) = ("7E8 05 42 02 00 00 00", "7E9 05 42 02 00 00 00");
+        assert!(both.no_freeze_frame(&text(&[e8, e9])));
+        assert!(both.no_freeze_frame(&text(&[e9, e8])));
+        for reply in [
+            text(&["7E8 05 42 02 00 03 04", e9]),
+            text(&[e8]),
+            text(&[e8, "7E9 03 7F 02 12"]),
+            text(&[e8, e9, "7EA 05 42"]),
+            Response::NoData,
+        ] {
+            assert!(!both.no_freeze_frame(&reply), "{reply:?}");
+        }
+        assert!(!Support::default().no_freeze_frame(&text(&[e8, e9])));
+        let mut lost = both.clone();
+        lost.unknown
+            .push(ReadRequest::item(Service::FreezeFrame, 0x20));
+        assert!(!lost.no_freeze_frame(&text(&[e8, e9])));
     }
 
     #[test]

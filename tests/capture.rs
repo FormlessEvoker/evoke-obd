@@ -196,6 +196,79 @@ fn follows_the_second_car_to_all_six_cylinders() {
     assert_sent(&sent, &["020200"]);
 }
 
+/// The freeze-frame items asked for.
+fn freeze_frame_items(sent: &[String]) -> Vec<&str> {
+    let masks = ["020000", "022000", "024000", "026000"];
+    let items = sent.iter().map(String::as_str);
+    items
+        .filter(|c| c.starts_with("02") && !masks.contains(c))
+        .collect()
+}
+
+#[test]
+fn skips_an_empty_freeze_frame() {
+    let car = Car::new(&["capture_second_vehicle_everything"]);
+    let (result, text, sent) = capture(car, "no-frame.txt");
+    let summary = result.unwrap();
+    assert_eq!(summary.support.ids(Service::FreezeFrame).len(), 41);
+    assert_eq!(freeze_frame_items(&sent), ["020200"]);
+    assert!(text.contains("# no freeze frame stored, so its data was not requested\n"));
+    assert_eq!(deidentify(&text).unwrap().comments_removed, 0);
+    // The rest is still asked for.
+    assert_sent(&sent, &["06A6", "06A7", "0902", "01010304050607"]);
+}
+
+#[test]
+fn records_a_stored_freeze_frame() {
+    let car = Car::new(&["capture_first_vehicle_freeze_frame"]);
+    let (result, text, sent) = capture(car, "frame.txt");
+    // One ECU has a frame and the other doesn't.
+    let ids = result.unwrap().support.ids(Service::FreezeFrame);
+    assert_eq!(ids.len(), 35);
+    assert_eq!(freeze_frame_items(&sent).len(), ids.len());
+    assert!(!text.contains("no freeze frame stored"));
+}
+
+#[test]
+fn records_the_freeze_frame_if_it_is_unclear_whether_there_is_one() {
+    let mut car = Car::new(&["capture_second_vehicle_everything"]);
+    car.silent.insert("020200", 1);
+    let (result, _, sent) = capture(car, "frame-timeout.txt");
+    assert_eq!(result.unwrap().timeouts, ["020200"]);
+    assert_eq!(freeze_frame_items(&sent).len(), 41);
+}
+
+#[test]
+fn key_off_with_one_ecu_awake() {
+    let car = Car::new(&["capture_first_vehicle_key_off"]);
+    let (result, _, sent) = capture(car, "key-off.txt");
+    let summary = result.unwrap();
+    assert_eq!(summary.responders, ["7E9"]);
+    assert!(!summary.no_ecu);
+    assert_eq!(freeze_frame_items(&sent), ["020200"]);
+    // The engine ECU is still asked directly.
+    assert_sent(&sent, &["0142", "ATSH 7E0", "ATSH 7DF"]);
+}
+
+#[test]
+fn stops_early_when_no_ecu_answers() {
+    let mut car = Car::new(&["synthetic_elm327_info"]);
+    let reply = "SEARCHING...\rUNABLE TO CONNECT\r\r";
+    car.replies.insert("0100".into(), reply.into());
+    let (result, text, sent) = capture(car, "no-ecu.txt");
+    let summary = result.unwrap();
+    assert!(summary.no_ecu);
+    assert!(summary.responders.is_empty());
+    assert_eq!(sent[sent.len() - 3..], ["0100", "0100", "ATDP"]);
+    assert!(text.ends_with("# no ECU answered, so nothing else was requested\n"));
+    assert_eq!(deidentify(&text).unwrap().comments_removed, 0);
+
+    let recorded = transcript::parse(&text).unwrap();
+    let mut elm = Elm::new(ReplayTransport::new(recorded));
+    assert!(capture::run(&mut elm, |_| {}).unwrap().no_ecu);
+    assert_eq!(elm.into_transport().remaining(), 0);
+}
+
 #[test]
 fn only_ever_reads() {
     // A car that claims to support everything.

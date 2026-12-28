@@ -1,7 +1,7 @@
 # Findings and roadmap
 
-Status as of 2026-12-28, after ten runs of `evoke-obd capture` on the first vehicle, one on
-a second vehicle, and a session that tried combined requests.
+Status as of 2026-12-28, after the first runs of adaptive capture (format 5) on both
+vehicles. What to record next is listed in section 12.
 
 ## 1. Where the project stands
 
@@ -208,11 +208,52 @@ cylinders (`tests/fixtures/capture_second_vehicle_running.txt`, de-identified).
 30. **The first vehicle's misfire is still confined to cylinder 4:** 190 in this driving
     cycle and an average of 860, against 0 to 2 for the other cylinders.
 
+### Adaptive capture on both vehicles
+
+Format 5 ran on the first vehicle (key off, key on, running) and the second (key on,
+running; the key-off run was cancelled). No command timed out. Every mask had a usable
+answer the first time in the running and key-on runs listed here, and everything listed was
+requested. One more key-on run on the second vehicle is not used: its ECUs went silent
+partway, probably because the ignition was not fully on. De-identified fixtures, in
+`tests/fixtures/`:
+
+- `capture_second_vehicle_everything.txt`: engine running, no codes.
+- `capture_first_vehicle_freeze_frame.txt`: key on, with P0304 and its freeze frame.
+- `capture_first_vehicle_key_off.txt`: only 7E9 awake.
+
+31. **Combined requests work on both vehicles**, parked. Every reply held all requested
+    signals, in the order asked, with nothing left over. Values match the single replies,
+    apart from readings that change from moment to moment. On the second vehicle six signals
+    took about 44 ms, against 47 ms for one; on the first, about 60 ms.
+32. **The length of a signal can differ from what a table says.** The first vehicle sends
+    one byte for `55` and `56`, where two were assumed. With the lengths from its own single
+    replies, every combined reply splits cleanly.
+33. **The second vehicle has no misfires on cylinders 5 and 6**, and all 10-cycle averages
+    are 0. Cylinder 2 counted 2 shortly after a cold start and no more in the next 13
+    minutes.
+34. **The first vehicle's freeze frame is saved.** All 35 items were answered, the same in
+    each run. P0304 is also a permanent code (`0A`). It was no longer pending in the last
+    key-on run, although cylinder 4 had counted 68 misfires in that driving cycle, so "not
+    pending" doesn't mean "not misfiring".
+35. **Without a freeze frame, asking for its data is wasted time.** `020200` returned code
+    `00 00` from both ECUs of the second vehicle, and the 40 other items `NO DATA`, at
+    111 ms each.
+36. **With the key off, no ECU of the second vehicle answers.** The adapter reports
+    `UNABLE TO CONNECT` and searches again for 3.4 s on every request. On the first vehicle
+    7E9 answers and offers 17 live signals. Whether it is powered in that key position or
+    only stays awake for a while after use is unknown.
+37. **ECUs can say what they are.** `090A` gives a name: 7E9 is `TCM` (transmission) on both
+    vehicles, which confirms finding 12, and 7E8 is `ECM` on the second.
+38. **`ATRV` can be wrong.** It returned `0.0V` in two runs on the first vehicle, while the
+    engine ECU reported 11.6 V and 14.1 V (`0142`). Later runs were normal. The cause is
+    unknown.
+
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
-noted inline below. Formats 1 to 4 ran on real vehicles (section 3). Format 5, which adapts
-to the vehicle, is so far only tested against a simulated car.
+noted inline below. Formats 1 to 5 ran on real vehicles (section 3); format 5 was the first
+to adapt to the vehicle. Format 6 adds two shortcuts (steps 1 and 4 below), so far only
+tested against a simulated car.
 
 Goal: make recording a useful, labelled fixture one command.
 
@@ -239,11 +280,15 @@ The prompt tells the person to put the car in that state and press Enter.
 **Command sequence** (since format 5; never includes mode `04`):
 
 1. Setup and identity: `init()`, `ATI`, `STI`, `ATRV`, then `ATH1`, `ATSP0`, `0100`, `ATDP`.
+   If the adapter can't connect to any ECU, `0100` is sent once more, and if that fails too
+   the capture ends there (finding 36). That is a complete capture, not a partial one.
 2. The support masks of modes 01, 02, 06 and 09, following each chain (finding 28).
 3. Trouble codes: `03`, `07` and `0A` (permanent codes).
 4. Everything any ECU lists, one request each: live data, freeze-frame data, monitor
    results including every cylinder, and vehicle information. A few basics, such as RPM,
-   coolant temperature and the VIN, are requested even if they aren't listed.
+   coolant temperature and the VIN, are requested even if they aren't listed. Freeze-frame
+   data is skipped if every ECU that offers it says that no frame is stored (finding 35). If
+   an answer is missing or unclear, it is requested anyway.
 5. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then the
    engine ECU's live data again with six signals per request, to show whether the car
    supports that. Then `ATAR` to clear the receive filter and `ATSH 7DF` to restore
@@ -253,8 +298,8 @@ A mask without a usable answer is requested once more. If that fails too, the su
 so, and the capture carries on with the next range. Requests to the car are built by a type
 that can only express reads (`ReadRequest`), so mode `04` can't be sent.
 
-Formats 1 to 4 used a fixed list, so those recordings can't be replayed through `capture`
-any more. They still work with `raw --replay` and as test data.
+Formats 1 to 4 used a fixed list, and format 5 lacks the shortcuts, so those recordings can't
+all be replayed through `capture` any more. They still work with `raw --replay` and as test data.
 
 A command that times out is recorded as a `!` line holding the partial response
 (capture format 2; format 1 only wrote a `# timeout:` comment, so its timeouts can't be
@@ -382,7 +427,9 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    can't be produced.
 3. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
    with a schedule per group of signals. Ask for up to six signals per request (finding 23),
-   and fall back to single requests on a car that doesn't support that. Check that every
+   and fall back to single requests on a car that doesn't support that. Learn each signal's
+   length from a single reply at the start of a run, rather than only from a table
+   (finding 32), and log those replies so that combined ones can be split later. Check that every
    reply comes from the expected ECU and names the requested signals, and log a mismatch as
    an error. Slow down after timeouts and errors, up to a fixed maximum rate that is never
    exceeded. Restore addressing on exit, as `capture` does.
@@ -512,7 +559,7 @@ Build the OBD layer against the real transcripts, in this order:
    (finding 15); steps 4, 5 and 7 need it.
 2. Supported-PID discovery: moved to phase 2a.
 3. Decoders for the logged signals (section 6), splitting combined replies by each PID's
-   length (finding 23). When several ECUs answer a PID, prefer the engine ECU (finding
+   length, as seen in that car's single replies (findings 23 and 32). When several ECUs answer a PID, prefer the engine ECU (finding
    17).
 4. Mode 03/07 DTC parsing into `P`/`C`/`B`/`U` codes, including the CAN count byte
    (finding 16), plus the count and MIL bit from `0101`. Three or more codes make a
@@ -563,6 +610,7 @@ power would widen the window after a drive. The server's design is open until on
 - Scenario sanity checks: compare the declared ignition state against the data and warn
   on a mismatch, noting that the declared value stays authoritative. Voltage is the most
   reliable signal so far; responder set may help per vehicle; RPM does not (finding 18).
+  Prefer the engine ECU's voltage (`0142`), since `ATRV` can be wrong (finding 38).
 - Let someone choose what a capture collects, instead of everything the car supports.
 - Live data view, DTC clear (with an explicit confirmation, since it also resets readiness
   monitors), and manufacturer-specific STN features.
@@ -578,8 +626,22 @@ power would widen the window after a drive. The server's design is open until on
   can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID
   masks alone, or only guessed.~~ Partly answered (finding 12): a targeted `7E0` query
-  confirms the engine ECU. Other roles still rest on the standard address convention.
+  confirms the engine ECU, and `090A` names an ECU that supports it (finding 37).
 - How consistently other cars order responders and which ECUs wake with the key off. On
-  the first vehicle, order varies per request and only 7E9 wakes with the key off. On the
-  second, order also varies; it hasn't been recorded with the key off.
+  the first vehicle, order varies per request and only 7E9 answers with the key off. On the
+  second, order also varies and none answers (finding 36).
+- Why `ATRV` sometimes reads `0.0V` (finding 38).
 - Whether `ATSH 7E0` / `ATCRA 7E8` behave the same on non-STN adapters.
+
+## 12. Next capture session
+
+Captures are done in bulk, so collect what is needed here and remove what is done.
+
+- **First vehicle, key off, after standing for several hours** and before turning the key any
+  further: does 7E9 still answer (finding 36)?
+- **Second vehicle, running and fully warm**, after a drive. The latest one was at 59 °C.
+- **Second vehicle, key off**, in format 6: does the capture end early on a real car?
+- **Every run:** compare `ATRV` with `0142`. If `ATRV` reads `0.0V`, replug the adapter and
+  run again.
+
+Done: the first vehicle's freeze frame, before its codes are cleared or its engine replaced.

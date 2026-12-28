@@ -12,8 +12,8 @@ use std::str::FromStr;
 
 use jiff::ZonedDateTime;
 
-use crate::adapter::{AdapterInfo, CommandError, Elm, INIT_SETTINGS, Response};
-use crate::support::{MAX_COMBINED, ReadRequest, Service, Support};
+use crate::adapter::{AdapterError, AdapterInfo, CommandError, Elm, INIT_SETTINGS, Response};
+use crate::support::{FREEZE_FRAME_CODE, MAX_COMBINED, ReadRequest, Service, Support};
 use crate::transport::Transport;
 
 /// Bumped when the header fields, the command plan or the transcript lines change shape.
@@ -24,7 +24,8 @@ use crate::transport::Transport;
 /// 4: late replies are recorded as `~` lines, commands sent to recover from a timeout
 /// appear in the transcript, and each reply has a comment with its timing.
 /// 5: the requests depend on what the car supports, instead of being a fixed list.
-pub const FORMAT_VERSION: u32 = 5;
+/// 6: ends early if no ECU answers, and skips the freeze-frame data if none is stored.
+pub const FORMAT_VERSION: u32 = 6;
 
 /// Ignition state, as declared by the person running the capture (never inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,10 +280,10 @@ const VEHICLE_INFO: &str = "vehicle information (mode 09)";
 const TARGETED: &str = "targeted query: engine ECU 7E0, replies from 7E8 only";
 
 /// Requested even if no mask lists them, so a capture has the basics when the masks can't
-/// be read, and shows how the car answers when they are unsupported.
+/// be read, and shows how the car answers when they are unsupported. The code that stored a
+/// freeze frame is always requested too.
 const ALWAYS: &[(Service, &[u8])] = &[
     (Service::LiveData, &[0x01, 0x05, 0x0C, 0x0D]),
-    (Service::FreezeFrame, &[0x02]),
     (Service::VehicleInfo, &[0x02, 0x04]),
 ];
 
@@ -292,6 +293,10 @@ pub(crate) const ODOMETER: u8 = 0xA6;
 
 /// ATAR drops the receive filter; ATSH 7DF restores the functional address.
 const RESTORE_ADDRESSING: [&str; 2] = ["ATAR", "ATSH 7DF"];
+
+/// Noted in the transcript when [`run`] leaves something out.
+pub(crate) const NO_ECU: &str = "no ECU answered, so nothing else was requested";
+pub(crate) const NO_FREEZE_FRAME: &str = "no freeze frame stored, so its data was not requested";
 
 /// Progress reported by [`run`] as it goes.
 #[derive(Debug)]
@@ -319,6 +324,8 @@ pub struct Summary {
     pub timeouts: Vec<String>,
     /// CAN IDs of the ECUs that answered the headers-on `0100`, in arrival order.
     pub responders: Vec<String>,
+    /// The adapter found no ECU to talk to, so the capture ended early.
+    pub no_ecu: bool,
     /// What the ECUs said they support.
     pub support: Support,
 }
@@ -327,6 +334,8 @@ pub struct Summary {
 /// transcript with section markers and the adapter identity.
 ///
 /// Adapter replies such as `NO DATA` or `UNABLE TO CONNECT` are data, not failures.
+/// If the adapter can't connect to any ECU, even when asked again, the capture ends early
+/// with `Ok`: it would search for several seconds on every further request.
 /// Timeouts are recorded and skipped. `init()` failing, an I/O error, or an adapter that
 /// stays silent after a timeout ends the capture with `Err`. If that happens while only the
 /// engine ECU is addressed, the commands that undo it are still attempted (best effort), so
@@ -349,7 +358,11 @@ pub fn run<T: Transport>(
         on_event,
     };
     run.identity()?;
-    run.protocol()?;
+    if !run.protocol()? {
+        run.elm.annotate(NO_ECU)?;
+        run.summary.no_ecu = true;
+        return Ok(run.summary);
+    }
     run.support()?;
 
     run.section(CODES)?;
@@ -370,6 +383,15 @@ pub fn run<T: Transport>(
         let mut ids = run.summary.support.ids(service);
         let always = ALWAYS.iter().filter(|(s, _)| *s == service);
         ids.extend(always.flat_map(|(_, ids)| *ids));
+        if service == Service::FreezeFrame {
+            // The code that stored the frame comes first: it says whether there is one.
+            ids.remove(&FREEZE_FRAME_CODE);
+            let code = run.send(ReadRequest::item(service, FREEZE_FRAME_CODE).as_str())?;
+            if code.is_some_and(|r| run.summary.support.no_freeze_frame(&r)) {
+                run.elm.annotate(NO_FREEZE_FRAME)?;
+                continue;
+            }
+        }
         for id in ids {
             run.send(ReadRequest::item(service, id).as_str())?;
         }
@@ -437,17 +459,23 @@ impl<T: Transport, F: FnMut(Event)> Run<'_, T, F> {
         Ok(())
     }
 
-    fn protocol(&mut self) -> Result<(), CommandError> {
+    /// Connect to the car. `false` if the adapter can't, which it is asked twice.
+    fn protocol(&mut self) -> Result<bool, CommandError> {
         self.section(PROTOCOL)?;
         self.send("ATH1")?;
         self.send("ATSP0")?;
         // Any request makes the adapter search for the protocol.
         let first = ReadRequest::item(Service::LiveData, 0x00);
-        if let Some(Response::Text(lines)) = self.send(first.as_str())? {
+        let failed = Some(Response::Error(AdapterError::UnableToConnect));
+        let mut reply = self.send(first.as_str())?;
+        if reply == failed {
+            reply = self.send(first.as_str())?;
+        }
+        if let Some(Response::Text(lines)) = &reply {
             self.summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
         }
         self.send("ATDP")?;
-        Ok(())
+        Ok(reply != failed)
     }
 
     fn support(&mut self) -> Result<(), CommandError> {

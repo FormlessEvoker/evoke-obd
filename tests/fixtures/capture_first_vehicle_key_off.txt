@@ -1,0 +1,196 @@
+# First vehicle (four cylinders), key in, not turned. Only the transmission ECU is awake.
+# Format 5: everything the car lists.
+# De-identified by `evoke-obd deidentify`: VIN and calibration IDs replaced, other vehicle
+# information zeroed, and comments that could name the vehicle or date removed.
+# evoke-obd capture (format 5)
+# Vehicle and ignition values were entered by the person running the capture.
+# ignition: off (key in, not turned)
+# tool: evoke-obd 0.1.0
+# --- init ---
+> ATZ
+< \r\rELM327 v1.4b\r\r
+# first data 878 ms, complete 878 ms
+> ATE0
+< ATE0\rOK\r\r
+# first data 15 ms, complete 15 ms
+> ATL0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATS1
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATH0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+# --- identity ---
+> ATI
+< ELM327 v1.4b\r\r
+# first data 15 ms, complete 15 ms
+> STI
+< STN2232 v5.12.4\r\r
+# first data 15 ms, complete 15 ms
+> ATRV
+< 11.8V\r\r
+# first data 15 ms, complete 15 ms
+# adapter: ELM327 v1.4b / STN2232 v5.12.4
+# --- protocol, headers on ---
+> ATH1
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATSP0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> 0100
+< SEARCHING...\r7E9 06 41 00 98 1A 80 13 \r\r
+# first data 15 ms, complete 3376 ms
+> ATDP
+< AUTO, ISO 15765-4 (CAN 11/500)\r\r
+# first data 15 ms, complete 15 ms
+# --- what each ECU supports ---
+> 0100
+< 7E9 06 41 00 98 1A 80 13 \r\r
+# first data 15 ms, complete 111 ms
+> 0120
+< 7E9 06 41 20 80 01 80 01 \r\r
+# first data 15 ms, complete 111 ms
+> 0140
+< 7E9 06 41 40 C0 80 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 020000
+< 7E9 07 42 00 00 58 1A 80 03 \r\r
+# first data 15 ms, complete 47 ms
+> 022000
+< 7E9 07 42 20 00 00 00 00 01 \r\r
+# first data 15 ms, complete 47 ms
+> 024000
+< 7E9 07 42 40 00 40 80 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0600
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 0900
+< 7E9 06 49 00 14 40 00 00 \r\r
+# first data 15 ms, complete 47 ms
+# --- trouble codes ---
+> 03
+< 7E9 02 43 00 \r\r
+# first data 15 ms, complete 47 ms
+> 07
+< 7E9 02 47 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0A
+< 7E9 02 4A 00 \r\r
+# first data 15 ms, complete 47 ms
+# --- live data (mode 01) ---
+> 0101
+< 7E9 06 41 01 00 04 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0104
+< 7E9 03 41 04 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0105
+< 7E9 03 41 05 47 \r\r
+# first data 15 ms, complete 47 ms
+> 010C
+< 7E9 04 41 0C 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 010D
+< 7E9 03 41 0D 00 \r\r
+# first data 15 ms, complete 47 ms
+> 010F
+< 7E9 03 41 0F 39 \r\r
+# first data 15 ms, complete 47 ms
+> 0111
+< 7E9 03 41 11 39 \r\r
+# first data 15 ms, complete 47 ms
+> 011C
+< 7E9 03 41 1C 07 \r\r
+# first data 15 ms, complete 47 ms
+> 011F
+< 7E9 04 41 1F 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0121
+< 7E9 04 41 21 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0130
+< 7E9 03 41 30 FF \r\r
+# first data 15 ms, complete 47 ms
+> 0131
+< 7E9 04 41 31 1C 26 \r\r
+# first data 15 ms, complete 47 ms
+> 0141
+< 7E9 06 41 41 00 04 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0142
+< 7E9 04 41 42 2C FA \r\r
+# first data 15 ms, complete 47 ms
+> 0149
+< 7E9 03 41 49 27 \r\r
+# first data 15 ms, complete 47 ms
+# --- freeze frame (mode 02) ---
+> 020200
+< 7E9 05 42 02 00 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 020400
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 020500
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 020C00
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 020D00
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 020F00
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 021100
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 021F00
+< NO DATA\r\r
+# first data 110 ms, complete 110 ms
+> 024200
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 024900
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+# --- on-board monitor results (mode 06) ---
+# --- vehicle information (mode 09) ---
+> 0902
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 0904
+< 7E9 10 13 49 04 01 54 53 31 \r7E9 21 43 41 4C 30 30 30 30 \r7E9 22 30 30 30 30 30 30 00 \r\r
+# first data 15 ms, complete 47 ms
+> 0906
+< 7E9 07 49 06 00 00 00 00 00 \r\r
+# first data 14 ms, complete 47 ms
+> 090A
+< 7E9 10 17 49 0A 00 00 00 00 \r7E9 21 00 00 00 00 00 00 00 \r7E9 22 00 00 00 00 00 00 00 \r7E9 23 00 00 00 00 00 00 00 \r\r
+# first data 15 ms, complete 63 ms
+# --- targeted query: engine ECU 7E0, replies from 7E8 only ---
+> ATSH 7E0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATCRA 7E8
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> 0902
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 0101
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> 03
+< NO DATA\r\r
+# first data 111 ms, complete 111 ms
+> ATAR
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATSH 7DF
+< OK\r\r
+# first data 15 ms, complete 15 ms

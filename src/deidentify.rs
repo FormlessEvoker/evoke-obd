@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
-use crate::capture::{Ignition, ODOMETER, SECTIONS};
+use crate::capture::{Ignition, NO_ECU, NO_FREEZE_FRAME, ODOMETER, SECTIONS};
 use crate::transcript::{self, escape, unescape};
 
 /// The VIN that replaces every real one.
@@ -294,6 +294,8 @@ fn is_harmless_comment(comment: &str) -> bool {
         "Vehicle and ignition values were entered by the person running the capture."
             | "back in step with the adapter"
             | "restoring adapter state after the error"
+            | NO_ECU
+            | NO_FREEZE_FRAME
     ) || is_timing(comment)
 }
 

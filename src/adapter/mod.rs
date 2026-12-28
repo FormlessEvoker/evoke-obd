@@ -18,6 +18,12 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INIT_RESET: &str = "ATZ";
 pub const INIT_SETTINGS: [&str; 4] = ["ATE0", "ATL0", "ATS1", "ATH0"];
 
+/// Address only the engine ECU (7E0) and receive only its replies (7E8).
+pub(crate) const ADDRESS_ENGINE: [&str; 2] = ["ATSH 7E0", "ATCRA 7E8"];
+/// Undo [`ADDRESS_ENGINE`]: ATAR drops the receive filter; ATSH 7DF restores the
+/// functional address.
+pub(crate) const RESTORE_ADDRESSING: [&str; 2] = ["ATAR", "ATSH 7DF"];
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error("I/O error: {0}")]
@@ -151,9 +157,7 @@ impl<T: Transport> Elm<T> {
         if command.is_empty() || command.contains(char::is_control) {
             return Err(CommandError::InvalidCommand(command.to_string()));
         }
-        if !self.unanswered.is_empty() {
-            self.resync()?;
-        }
+        self.recover()?;
         self.transport.clear_input()?;
         self.rx.clear();
         self.mid_reply = false;
@@ -184,6 +188,17 @@ impl<T: Transport> Elm<T> {
                 })
             }
         }
+    }
+
+    /// Get back in step with the adapter if an earlier command timed out or failed.
+    ///
+    /// [`Elm::exchange`] does this itself. Calling it first separates the time it takes
+    /// from the next command.
+    pub fn recover(&mut self) -> Result<(), CommandError> {
+        if self.unanswered.is_empty() {
+            return Ok(());
+        }
+        self.resync()
     }
 
     /// Write `command` and note it as unanswered, even if the write fails: the adapter
@@ -269,7 +284,7 @@ impl<T: Transport> Elm<T> {
     }
 
     /// Send a command that must answer `OK`.
-    fn expect_ok(&mut self, command: &str) -> Result<(), CommandError> {
+    pub(crate) fn expect_ok(&mut self, command: &str) -> Result<(), CommandError> {
         match self.command(command)? {
             Response::Ok => Ok(()),
             response => Err(CommandError::Unexpected {
@@ -326,6 +341,17 @@ impl<T: Transport> Elm<T> {
     /// Current protocol description (`ATDP`), e.g. `AUTO` or `ISO 15765-4 (CAN 11/500)`.
     pub fn protocol(&mut self) -> Result<String, CommandError> {
         self.text_line("ATDP")
+    }
+
+    /// Best effort after an error: send every command of [`RESTORE_ADDRESSING`] and ignore
+    /// the results, so the original error is the one reported. A recorder failure doesn't
+    /// stop this: `send_raw` records only after the adapter has answered, so the command
+    /// has still been applied.
+    pub(crate) fn restore_addressing_after_error(&mut self) {
+        let _ = self.annotate("restoring adapter state after the error");
+        for command in RESTORE_ADDRESSING {
+            let _ = self.command(command);
+        }
     }
 
     pub fn into_transport(self) -> T {

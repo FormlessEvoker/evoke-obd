@@ -14,6 +14,7 @@ ELM327/STN adapter. Implemented so far:
   `Response` parser (`Ok`, `NoData`, `Unknown`, `Error`, `Text`). After a timeout it gets
   back in step with the adapter before sending anything else (section 6).
 - `support`: finds out which data each ECU offers, and builds requests that can only read.
+- `poll`: asks the engine ECU for its data on a schedule and checks every reply (section 6).
 - `capture`: labelled, read-only capture runs of everything a car offers (section 4).
 - `deidentify`: writes a copy of a transcript without the VIN, calibration IDs and other
   identifying data (section 4).
@@ -425,15 +426,30 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    uses it, and the logger will.
    Requests built from the masks are of a type that can only express reads, so mode `04`
    can't be produced.
-3. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
-   with a schedule per group of signals. Ask for up to six signals per request (finding 23),
-   and fall back to single requests on a car that doesn't support that. Learn each signal's
-   length from a single reply at the start of a run, rather than only from a table
-   (finding 32), and log those replies so that combined ones can be split later. Check that every
-   reply comes from the expected ECU and names the requested signals, and log a mismatch as
-   an error. Slow down after timeouts and errors, up to a fixed maximum rate that is never
-   exceeded. Restore addressing on exit, as `capture` does.
-4. Storage in `evoke-obd-logger`, as described under "Log files" below.
+3. Polling session, in the library. **Implemented** (`src/poll.rs`), tested against a
+   simulated car that answers from the fixtures, but **not yet on a real one**.
+   - Headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10). Addressing is
+     restored on exit, also after an error.
+   - It starts by reading the masks and each live signal alone, to learn its length
+     (finding 32). Those replies are reported like all others, so that combined ones can be
+     split later. By calculation this takes about 15 s on the first vehicle, including the
+     protocol search.
+   - Then up to six signals per request (finding 23), at the intervals below. A combined
+     request that fails twice without ever having worked is split into single ones.
+   - The freeze frame is read once, in the gaps of the schedule.
+   - A reply counts as a sample only if every line is from 7E8, the message is complete and
+     it holds exactly what was asked for. Anything else is reported as an error, with the
+     raw reply.
+   - The configured rate is never exceeded, and can't be set above 5 per second. If the
+     schedule needs more than 80% of it, all intervals are stretched by the same factor. The
+     pause doubles with each failure, up to 5 s, and halves with each good reply.
+   - After 10 failures in a row, or a voltage reset of the adapter, the session ends with an
+     error. The logger should then start a new one, which sets up the adapter again.
+   - A signal that is listed but couldn't be read at the start is requested alone, with the
+     codes, for the rest of the session.
+   - The odometer is read only once, at the start.
+4. Storage in `evoke-obd-logger`, as described under "Log files" below, and its settings
+   file (see "Settings").
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
    the development machine and copy the binary over, since compiling on a Pi 3B is slow.
 6. Automatic start and status light (below).
@@ -461,6 +477,18 @@ parked.
 SQLite on the Pi was considered. It also survives power cuts, but the logger only appends,
 and separate files that never change are easier to copy, upload and recover. SQLite remains
 a good place to import logs for analysis (section 8).
+
+**Settings.** One TOML file, e.g. `/etc/evoke-obd/logger.toml`, with the port, the maximum
+rate, the intervals and the log folder.
+- Priority: command-line flag, environment variable, file, default. Unknown keys and invalid
+  values stop startup with a clear message.
+- It can lower the maximum rate but not raise it above 5 per second, and can't add commands.
+- Each log starts with the settings in effect.
+- What the car supports and signal lengths are learned at every start, never saved: they can
+  change with the car or its engine.
+- During Pi setup (step 5), a `setup` command finds the adapter, confirms it with `ATI`,
+  and writes the file in one step (write a new file, then swap it in). It opens only USB
+  ports that look like an adapter. A `check-config` command checks edits made by hand.
 
 **Making sure it runs.**
 - **systemd** starts the logger at boot and restarts it whenever it exits, with the start
@@ -622,6 +650,8 @@ power would widen the window after a drive. The server's design is open until on
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
 - How combined requests and request times hold up on the Pi, while driving and on other
   cars.
+- Whether polling holds up on a real car: the start-up time, combined replies while driving,
+  and recovery after the ignition is turned off and on.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
   can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID

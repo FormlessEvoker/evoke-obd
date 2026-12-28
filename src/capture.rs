@@ -12,8 +12,11 @@ use std::str::FromStr;
 
 use jiff::ZonedDateTime;
 
-use crate::adapter::{AdapterError, AdapterInfo, CommandError, Elm, INIT_SETTINGS, Response};
-use crate::support::{FREEZE_FRAME_CODE, MAX_COMBINED, ReadRequest, Service, Support};
+use crate::adapter::{
+    ADDRESS_ENGINE, AdapterError, AdapterInfo, CommandError, Elm, INIT_SETTINGS,
+    RESTORE_ADDRESSING, Response,
+};
+use crate::support::{FREEZE_FRAME_CODE, MAX_COMBINED, ODOMETER, ReadRequest, Service, Support};
 use crate::transport::Transport;
 
 /// Bumped when the header fields, the command plan or the transcript lines change shape.
@@ -287,13 +290,6 @@ const ALWAYS: &[(Service, &[u8])] = &[
     (Service::VehicleInfo, &[0x02, 0x04]),
 ];
 
-/// The odometer. Requested alone, never combined with other signals, so that it can be
-/// found and removed when a capture is de-identified.
-pub(crate) const ODOMETER: u8 = 0xA6;
-
-/// ATAR drops the receive filter; ATSH 7DF restores the functional address.
-const RESTORE_ADDRESSING: [&str; 2] = ["ATAR", "ATSH 7DF"];
-
 /// Noted in the transcript when [`run`] leaves something out.
 pub(crate) const NO_ECU: &str = "no ECU answered, so nothing else was requested";
 pub(crate) const NO_FREEZE_FRAME: &str = "no freeze frame stored, so its data was not requested";
@@ -398,7 +394,7 @@ pub fn run<T: Transport>(
     }
 
     if let Err(e) = run.targeted() {
-        restore_after_error(run.elm, &RESTORE_ADDRESSING);
+        run.elm.restore_addressing_after_error();
         return Err(e);
     }
     Ok(run.summary)
@@ -492,8 +488,9 @@ impl<T: Transport, F: FnMut(Event)> Run<'_, T, F> {
     /// signals per request, to show whether the car supports that.
     fn targeted(&mut self) -> Result<(), CommandError> {
         self.section(TARGETED)?;
-        self.send("ATSH 7E0")?;
-        self.send("ATCRA 7E8")?;
+        for command in ADDRESS_ENGINE {
+            self.send(command)?;
+        }
         for request in [
             ReadRequest::item(Service::VehicleInfo, 0x02),
             ReadRequest::item(Service::LiveData, 0x01),
@@ -510,19 +507,6 @@ impl<T: Transport, F: FnMut(Event)> Run<'_, T, F> {
             self.send(command)?;
         }
         Ok(())
-    }
-}
-
-/// Best effort: send every command and ignore the results, so the original error is the
-/// one reported. A recorder failure doesn't stop this: `send_raw` records only after the
-/// adapter has answered, so the command has still been applied.
-fn restore_after_error<T: Transport>(elm: &mut Elm<T>, commands: &[&str]) {
-    if commands.is_empty() {
-        return;
-    }
-    let _ = elm.annotate("restoring adapter state after the error");
-    for command in commands {
-        let _ = elm.command(command);
     }
 }
 

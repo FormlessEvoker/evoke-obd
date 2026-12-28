@@ -14,6 +14,10 @@ pub const MAX_COMBINED: usize = 6;
 /// The freeze-frame item with the code that stored the frame, or zero if there is none.
 pub const FREEZE_FRAME_CODE: u8 = 0x02;
 
+/// The odometer. Requested alone, never combined with other signals, so that it can be
+/// found and removed when a capture is de-identified.
+pub(crate) const ODOMETER: u8 = 0xA6;
+
 /// OBD-II services that list what they support. All of them only read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -80,6 +84,12 @@ impl ReadRequest {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The bytes sent to the car: the mode, then what is asked for.
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let byte = |i| u8::from_str_radix(&self.0[i..i + 2], 16).expect("requests are hex");
+        (0..self.0.len()).step_by(2).map(byte).collect()
     }
 }
 

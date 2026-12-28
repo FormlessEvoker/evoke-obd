@@ -177,6 +177,18 @@ fn zeroes_vehicle_information_it_does_not_know() {
             "62 F1 90 00 00 00 ",
         ),
         ("STSN", "110012345678", "000000000000"),
+        // The odometer.
+        (
+            "01A6",
+            "7E8 06 41 A6 00 12 34 56 ",
+            "7E8 06 41 A6 00 00 00 00 ",
+        ),
+        ("02A600", "42 A6 00 00 12 34 56 ", "42 A6 00 00 00 00 00 "),
+        (
+            "010DA6",
+            "41 0D 32 A6 00 12 34 56 ",
+            "41 0D 00 00 00 00 00 00 ",
+        ),
         ("AT@2", "MY CAR", "00 000"),
         (
             "ATI",
@@ -304,6 +316,8 @@ fn keeps_only_known_comments() {
 # tool: evoke-obd 0.1.0
 # --- init ---
 # --- identity ---
+# --- live data (mode 01) ---
+# --- functional queries (all ECUs) ---
 # first data 15 ms, complete 47 ms
 # complete 5000 ms
 # late reply, complete 6000 ms; not used

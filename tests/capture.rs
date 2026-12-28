@@ -1,17 +1,113 @@
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::time::Duration;
 
 use evoke_obd::adapter::{CommandError, Elm};
-use evoke_obd::capture::{self, Event};
-use evoke_obd::transcript::{self, Exchange, Recorder};
+use evoke_obd::capture::{self, Event, Summary};
+use evoke_obd::deidentify::deidentify;
+use evoke_obd::support::Service;
+use evoke_obd::transcript::{self, Recorder};
 use evoke_obd::transport::{ReplayTransport, Transport};
 
-fn fixture() -> Vec<Exchange> {
-    let path = format!(
-        "{}/tests/fixtures/capture_engine_running.txt",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    transcript::load(path.as_ref()).expect("load fixture")
+/// A car and adapter that answer in any order with what real ones did, and `NO DATA` to
+/// requests that weren't recorded.
+struct Car {
+    replies: HashMap<String, String>,
+    /// Commands that get no answer, each the given number of times.
+    silent: HashMap<&'static str, usize>,
+    /// The link drops for a moment as this is sent, after the adapter received it.
+    drops_on: Option<&'static str>,
+    sent: Vec<String>,
+    line: Vec<u8>,
+    output: VecDeque<u8>,
+    busy: bool,
+    only_engine: bool,
+}
+
+impl Car {
+    fn new(fixtures: &[&str]) -> Self {
+        let mut replies = HashMap::new();
+        for name in fixtures {
+            let dir = env!("CARGO_MANIFEST_DIR");
+            let path = format!("{dir}/tests/fixtures/{name}.txt");
+            for ex in transcript::load(path.as_ref()).expect("load fixture") {
+                // The first one, sent to all ECUs.
+                replies.entry(ex.command).or_insert(ex.response);
+            }
+        }
+        Self {
+            replies,
+            silent: HashMap::new(),
+            drops_on: None,
+            sent: Vec::new(),
+            line: Vec::new(),
+            output: VecDeque::new(),
+            busy: false,
+            only_engine: false,
+        }
+    }
+
+    fn four_cylinders() -> Self {
+        Self::new(&["capture_engine_running", "combined_requests"])
+    }
+
+    fn six_cylinders() -> Self {
+        Self::new(&["capture_second_vehicle_running"])
+    }
+
+    fn answer(&mut self, command: &str) {
+        match command {
+            "ATCRA 7E8" => self.only_engine = true,
+            "ATAR" => self.only_engine = false,
+            _ => {}
+        }
+        if let Some(times) = self.silent.get_mut(command).filter(|n| **n > 0) {
+            *times -= 1;
+            self.busy = true;
+            return;
+        }
+        let recorded = self.replies.get(command).map(String::as_str);
+        let mut reply = recorded.unwrap_or("NO DATA\r\r").to_string();
+        if self.only_engine {
+            let lines = reply.split('\r').filter(|l| !l.starts_with("7E9"));
+            reply = lines.collect::<Vec<_>>().join("\r");
+        }
+        self.output.extend(reply.bytes());
+        self.output.push_back(b'>');
+    }
+}
+
+impl Transport for Car {
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        for &b in data {
+            if std::mem::take(&mut self.busy) {
+                self.output.push_back(b'>'); // interrupted
+            } else if b != b'\r' {
+                self.line.push(b);
+            } else {
+                let command = String::from_utf8(std::mem::take(&mut self.line)).unwrap();
+                let command = command.trim().to_string();
+                self.sent.push(command.clone());
+                self.answer(&command);
+                if self.drops_on.take_if(|c| *c == command).is_some() {
+                    self.output.clear();
+                    return Err(io::Error::other("link dropped"));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.output.len());
+        for (slot, b) in buf.iter_mut().zip(self.output.drain(..n)) {
+            *slot = b;
+        }
+        Ok(n)
+    }
+    fn clear_input(&mut self) -> io::Result<()> {
+        self.output.clear();
+        Ok(())
+    }
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -22,168 +118,217 @@ fn scratch(name: &str) -> std::path::PathBuf {
     path
 }
 
-#[test]
-fn full_capture_replays_and_records_identically() {
-    let expected = fixture();
-    let out = scratch("full.txt");
-    let mut elm = Elm::new(ReplayTransport::new(expected.clone()))
+/// Run a capture; returns the result, the transcript and the commands sent.
+fn capture(car: Car, name: &str) -> (Result<Summary, CommandError>, String, Vec<String>) {
+    let out = scratch(name);
+    let mut elm = Elm::new(car)
+        .with_timeout(Duration::from_millis(20))
         .with_recorder(Recorder::create_new(&out).unwrap());
+    let result = capture::run(&mut elm, |_| {});
+    let sent = elm.into_transport().sent;
+    (result, std::fs::read_to_string(&out).unwrap(), sent)
+}
 
-    let mut sections = Vec::new();
-    let summary = capture::run(&mut elm, |e| {
-        if let Event::Section(t) = e {
-            sections.push(t.to_string());
-        }
-    })
-    .unwrap();
+fn assert_sent(sent: &[String], expected: &[&str]) {
+    for command in expected {
+        assert!(sent.iter().any(|s| s == command), "{command}: {sent:?}");
+    }
+}
 
-    assert_eq!(elm.into_transport().remaining(), 0, "whole plan was sent");
+#[test]
+fn requests_everything_the_first_car_supports() {
+    let (result, text, sent) = capture(Car::four_cylinders(), "four.txt");
+    let summary = result.unwrap();
+
     let adapter = summary.adapter.unwrap();
     assert_eq!(adapter.elm_id, "ELM327 v1.4b");
     assert_eq!(adapter.stn_id.as_deref(), Some("STN2232 v5.12.4"));
     // Arrival order as recorded; it varies between requests on a real bus.
     assert_eq!(summary.responders, ["7E9", "7E8"]);
     assert!(summary.timeouts.is_empty());
-    assert_eq!(summary.answered, expected.len(), "init commands count too");
-    assert_eq!(sections.len(), 1 + capture::PLAN.len());
+    assert_eq!(summary.answered, sent.len(), "init commands count too");
+    assert!(text.contains("# adapter: ELM327 v1.4b / STN2232 v5.12.4\n"));
+    let mut titles = capture::SECTIONS
+        .map(|t| format!("# --- {t} ---\n"))
+        .to_vec();
+    titles.insert(0, "# --- init ---\n".into());
+    let found: Vec<_> = titles.iter().map(|t| text.find(t).unwrap()).collect();
+    assert!(found.is_sorted(), "{found:?}");
 
-    let text = std::fs::read_to_string(&out).unwrap();
-    assert!(
-        text.contains("# adapter: ELM327 v1.4b / STN2232 v5.12.4\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("# --- functional queries (all ECUs) ---\n"),
-        "{text}"
-    );
-    assert_eq!(
-        transcript::parse(&text).unwrap(),
-        expected,
-        "byte-exact round trip"
-    );
+    // Every live signal alone, in particular intake pressure.
+    let engine = summary.support.ids_of(Service::LiveData, "7E8");
+    assert_eq!(engine.len(), 42);
+    for pid in summary.support.ids(Service::LiveData) {
+        assert_sent(&sent, &[&format!("01{pid:02X}")]);
+    }
+    assert_sent(&sent, &["010B", "03", "07", "0A", "0902", "0904"]);
+    // Cylinders 1 to 4 and no more. This car has no general misfire results.
+    assert_sent(&sent, &["06A2", "06A3", "06A4", "06A5"]);
+    for unsupported in ["06A1", "06A6"] {
+        assert!(!sent.iter().any(|s| s == unsupported));
+    }
+    // The freeze frame.
+    assert_sent(&sent, &["020200", "020300", "020500", "020C00", "021F00"]);
+    // And the engine's signals again, six per request.
+    let grouped: Vec<u8> = sent
+        .iter()
+        .filter(|c| c.starts_with("01") && c.len() > 4)
+        .flat_map(|c| {
+            (2..c.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&c[i..i + 2], 16))
+        })
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(grouped, Vec::from_iter(engine));
 }
 
-/// The fixture with `0904` timing out: answered late, or not at all, in which case the
-/// adapter is probed with `ATI` before the capture goes on.
-fn fixture_with_timeout(late: bool) -> Vec<Exchange> {
-    let mut exchanges = fixture();
-    let at = exchanges
-        .iter()
-        .position(|ex| ex.command == "0904")
-        .unwrap();
-    let reply = std::mem::take(&mut exchanges[at].response);
-    exchanges[at].timed_out = true;
-    if late {
-        exchanges[at].late = Some(reply);
-    } else {
-        let probe = exchanges.iter().find(|ex| ex.command == "ATI").unwrap();
-        exchanges.insert(at + 1, probe.clone());
+#[test]
+fn follows_the_second_car_to_all_six_cylinders() {
+    let (result, _, sent) = capture(Car::six_cylinders(), "six.txt");
+    let summary = result.unwrap();
+    assert_sent(&sent, &["06A1", "06A2", "06A5", "06A6", "06A7"]);
+    assert!(!sent.contains(&"06A8".to_string()));
+    let engine = summary.support.ids_of(Service::LiveData, "7E8");
+    assert!(!engine.contains(&0x0B), "no intake pressure signal");
+    // No recorded answer about freeze frames: the code that set one is asked for anyway.
+    assert!(summary.support.ids(Service::FreezeFrame).is_empty());
+    assert_sent(&sent, &["020200"]);
+}
+
+#[test]
+fn only_ever_reads() {
+    // A car that claims to support everything.
+    let mut car = Car::four_cylinders();
+    for base in (0..=0xE0).step_by(0x20) {
+        for (request, reply) in [
+            (format!("01{base:02X}"), format!("06 41 {base:02X}")),
+            (format!("02{base:02X}00"), format!("07 42 {base:02X} 00")),
+            (format!("06{base:02X}"), format!("06 46 {base:02X}")),
+            (format!("09{base:02X}"), format!("06 49 {base:02X}")),
+        ] {
+            let reply = format!("7E8 {reply} FF FF FF FF \r\r");
+            car.replies.insert(request, reply);
+        }
     }
-    exchanges
+    let (result, _, sent) = capture(car, "everything.txt");
+    result.unwrap();
+    assert!(sent.len() > 4 * 248);
+    for command in &sent {
+        let read = ["AT", "ST", "01", "02", "03", "06", "07", "09", "0A"];
+        assert!(read.contains(&&command[..2]), "{command}");
+    }
+    // The odometer is never combined with other signals.
+    let has_odometer =
+        |c: &&String| c.starts_with("01") && c.as_bytes().chunks(2).any(|pid| pid == b"A6");
+    let odometer: Vec<_> = sent.iter().filter(has_odometer).collect();
+    assert_eq!(odometer, ["01A6"]);
+}
+
+#[test]
+fn a_capture_replays_and_can_be_deidentified() {
+    for (name, car) in [("a", Car::four_cylinders()), ("b", Car::six_cylinders())] {
+        let (result, text, _) = capture(car, &format!("replay-{name}.txt"));
+        let first = result.unwrap();
+        let recorded = transcript::parse(&text).unwrap();
+
+        let out = scratch(&format!("replayed-{name}.txt"));
+        let mut elm = Elm::new(ReplayTransport::new(recorded.clone()))
+            .with_recorder(Recorder::create_new(&out).unwrap());
+        let again = capture::run(&mut elm, |_| {}).unwrap();
+        assert_eq!(elm.into_transport().remaining(), 0);
+        assert_eq!(again.support, first.support);
+        let replayed = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(transcript::parse(&replayed).unwrap(), recorded);
+
+        // The fixtures are clean already, so nothing may change, comments included.
+        let cleaned = deidentify(&text).unwrap();
+        assert_eq!(cleaned.comments_removed, 0);
+        assert_eq!(transcript::parse(&cleaned.text).unwrap(), recorded);
+    }
 }
 
 #[test]
 fn timeout_is_noted_and_capture_continues() {
-    for late in [true, false] {
-        let expected = fixture_with_timeout(late);
-        let out = scratch(&format!("timeout-{late}.txt"));
-        let mut elm = Elm::new(ReplayTransport::new(expected.clone()))
-            .with_timeout(Duration::from_millis(20))
-            .with_recorder(Recorder::create_new(&out).unwrap());
+    let mut car = Car::four_cylinders();
+    car.silent.insert("0904", 1);
+    let out = scratch("timeout.txt");
+    let mut elm = Elm::new(car)
+        .with_timeout(Duration::from_millis(20))
+        .with_recorder(Recorder::create_new(&out).unwrap());
+    let mut timeouts = 0;
+    let summary = capture::run(&mut elm, |e| {
+        timeouts += usize::from(matches!(e, Event::Timeout { .. }));
+    })
+    .unwrap();
+    assert_eq!(timeouts, 1);
+    assert_eq!(summary.timeouts, ["0904"]);
+    assert_sent(&elm.into_transport().sent, &["ATSH 7DF"]);
 
-        let mut timeouts = 0;
-        let summary = capture::run(&mut elm, |e| {
-            if matches!(e, Event::Timeout { .. }) {
-                timeouts += 1;
-            }
-        })
-        .unwrap();
+    // The recording replays the same way, recovery included.
+    let recorded = transcript::load(&out).unwrap();
+    let mut elm = Elm::new(ReplayTransport::new(recorded)).with_timeout(Duration::from_millis(20));
+    let summary = capture::run(&mut elm, |_| {}).unwrap();
+    assert_eq!(summary.timeouts, ["0904"]);
+    assert_eq!(elm.into_transport().remaining(), 0);
+}
 
-        assert_eq!(summary.timeouts, ["0904"]);
-        assert_eq!(summary.answered, fixture().len() - 1);
-        assert_eq!(timeouts, 1);
-        assert_eq!(elm.take_late_reply().is_some(), late);
-        assert_eq!(elm.into_transport().remaining(), 0);
-        // So the recording replays the same way, recovery included.
-        let text = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(transcript::parse(&text).unwrap(), expected, "{text}");
+#[test]
+fn a_lost_mask_does_not_cost_the_rest() {
+    // `0120` is asked for once in a capture that goes well.
+    for (lost, unknown) in [(1, 0), (2, 1)] {
+        let mut car = Car::four_cylinders();
+        car.silent.insert("0120", lost);
+        let (result, _, sent) = capture(car, &format!("mask-{lost}.txt"));
+        let summary = result.unwrap();
+        assert_eq!(summary.timeouts.len(), lost);
+        assert_eq!(summary.support.unknown.len(), unknown);
+        // Signals after the range that got lost.
+        let after = summary
+            .support
+            .ids(Service::LiveData)
+            .into_iter()
+            .filter(|p| *p > 0x40);
+        assert!(after.count() > 0);
+        assert_eq!(sent.contains(&"0121".to_string()), unknown == 0);
     }
 }
 
 #[test]
+fn asks_for_the_basics_without_any_masks() {
+    let mut car = Car::four_cylinders();
+    car.replies
+        .retain(|c, _| !c.starts_with("01") && !c.starts_with("02"));
+    let (result, _, sent) = capture(car, "no-masks.txt");
+    assert!(result.unwrap().support.ids(Service::LiveData).is_empty());
+    assert_sent(&sent, &["0101", "0105", "010C", "010D", "020200", "0902"]);
+}
+
+#[test]
 fn transport_failure_ends_the_capture() {
-    let mut short = fixture();
-    short.truncate(15); // runs out partway through the functional queries
-    let mut elm = Elm::new(ReplayTransport::new(short));
-    let err = capture::run(&mut elm, |_| {}).unwrap_err();
+    let mut car = Car::four_cylinders();
+    car.drops_on = Some("010C");
+    let (result, _, sent) = capture(car, "failure.txt");
+    let err = result.unwrap_err();
     assert!(matches!(err, CommandError::Io(_)), "{err}");
-}
-
-/// Replays a transcript, but the write of one command fails after the adapter has
-/// received it (its recorded exchange is consumed and its reply discarded).
-struct FailsOn {
-    inner: ReplayTransport,
-    command: &'static str,
-    sent: Vec<String>,
-}
-
-impl Transport for FailsOn {
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        let cmd = String::from_utf8_lossy(data.trim_ascii()).into_owned();
-        self.inner.write_all(data)?;
-        self.sent.push(cmd.clone());
-        if cmd == self.command {
-            self.inner.clear_input()?;
-            return Err(io::Error::other("link dropped"));
-        }
-        Ok(())
-    }
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf)
-    }
+    assert_eq!(sent.last().unwrap(), "010C");
 }
 
 #[test]
 fn failure_in_targeted_section_still_restores_addressing() {
     // The adapter accepts `ATSH 7E0`, then the link fails on `ATCRA 7E8`: the targeted
     // queries are skipped but `ATAR` and `ATSH 7DF` must still be sent.
-    let mut exchanges = fixture();
-    let at = exchanges
-        .iter()
-        .position(|ex| ex.command == "ATCRA 7E8")
-        .unwrap();
-    let skipped: Vec<_> = exchanges
-        .drain(at + 1..at + 4)
-        .map(|ex| ex.command)
-        .collect();
-    assert_eq!(skipped, ["0902", "0101", "03"]);
-    // Whether the adapter got `ATCRA 7E8` is unknown, so it is probed first.
-    let probe = exchanges.iter().find(|ex| ex.command == "ATI").unwrap();
-    exchanges.insert(at + 1, probe.clone());
-
-    let out = scratch("restore.txt");
-    let transport = FailsOn {
-        inner: ReplayTransport::new(exchanges),
-        command: "ATCRA 7E8",
-        sent: Vec::new(),
-    };
-    let mut elm = Elm::new(transport)
-        .with_timeout(Duration::from_millis(20))
-        .with_recorder(Recorder::create_new(&out).unwrap());
-    let err = capture::run(&mut elm, |_| {}).unwrap_err();
+    let mut car = Car::four_cylinders();
+    car.drops_on = Some("ATCRA 7E8");
+    let (result, text, sent) = capture(car, "restore.txt");
+    let err = result.unwrap_err();
     assert!(err.to_string().contains("link dropped"), "{err}");
-
-    let transport = elm.into_transport();
-    assert_eq!(transport.inner.remaining(), 0);
-    assert_eq!(
-        transport.sent[transport.sent.len() - 5..],
-        ["ATCRA 7E8", "", "ATI", "ATAR", "ATSH 7DF"]
-    );
-    let text = std::fs::read_to_string(&out).unwrap();
-    assert!(
-        text.contains("# restoring adapter state after the error\n> ATI\n"),
-        "{text}"
-    );
+    // Whether the adapter got `ATCRA 7E8` is unknown, so it is probed first.
+    let last = &sent[sent.len() - 5..];
+    assert_eq!(last.first().unwrap(), "ATSH 7E0");
+    assert_eq!(last[1..], ["ATCRA 7E8", "ATI", "ATAR", "ATSH 7DF"]);
+    let restoring = "# restoring adapter state after the error\n> ATI\n";
+    assert!(text.contains(restoring), "{text}");
 }
 
 /// A transcript writer that fails for good (like a full disk) once `trigger` would be
@@ -211,30 +356,13 @@ impl io::Write for FailsAt {
 #[test]
 fn recorder_failure_in_targeted_section_still_restores_addressing() {
     // The adapter accepts `ATCRA 7E8`, but recording it fails, as does every later write.
-    let mut exchanges = fixture();
-    let at = exchanges
-        .iter()
-        .position(|ex| ex.command == "ATCRA 7E8")
-        .unwrap();
-    exchanges.drain(at + 1..at + 4);
-
-    let transport = FailsOn {
-        inner: ReplayTransport::new(exchanges),
-        command: "(never)",
-        sent: Vec::new(),
-    };
-    let mut elm = Elm::new(transport).with_recorder(Recorder::new(FailsAt {
+    let mut elm = Elm::new(Car::four_cylinders()).with_recorder(Recorder::new(FailsAt {
         trigger: "> ATCRA 7E8",
         written: String::new(),
         failed: false,
     }));
     let err = capture::run(&mut elm, |_| {}).unwrap_err();
     assert!(err.to_string().contains("disk full"), "{err}");
-
-    let transport = elm.into_transport();
-    assert_eq!(transport.inner.remaining(), 0);
-    assert_eq!(
-        transport.sent[transport.sent.len() - 3..],
-        ["ATCRA 7E8", "ATAR", "ATSH 7DF"]
-    );
+    let sent = elm.into_transport().sent;
+    assert_eq!(sent[sent.len() - 3..], ["ATCRA 7E8", "ATAR", "ATSH 7DF"]);
 }

@@ -11,6 +11,7 @@ use jiff::ZonedDateTime;
 use evoke_obd::adapter::{Elm, Response};
 use evoke_obd::capture::{self, Event, Ignition, Metadata, Vehicle};
 use evoke_obd::deidentify::Cleaned;
+use evoke_obd::support::{ReadRequest, Service};
 use evoke_obd::transcript::{self, Recorder};
 use evoke_obd::transport::{self, ReplayTransport, SerialTransport, Transport};
 
@@ -45,7 +46,7 @@ enum Command {
         #[command(flatten)]
         rec: Recording,
     },
-    /// Record a labelled transcript of a fixed, read-only command sequence
+    /// Record a labelled transcript of everything the car offers, without changing anything
     ///
     /// Missing vehicle details are prompted for. Never clears codes (no mode 04).
     Capture {
@@ -296,6 +297,23 @@ fn capture(conn: &Connection, args: &CaptureArgs) -> Result<()> {
                 ids => ids.join(", "),
             };
             eprintln!("responders: {responders} (answered 0100)");
+            let count = |service| summary.support.ids(service).len();
+            eprintln!(
+                "supported:  {} live signals, {} freeze-frame signals, {} monitors, \
+                 {} kinds of vehicle information",
+                count(Service::LiveData),
+                count(Service::FreezeFrame),
+                count(Service::Monitors),
+                count(Service::VehicleInfo),
+            );
+            let unknown = &summary.support.unknown;
+            if !unknown.is_empty() {
+                let requests: Vec<_> = unknown.iter().map(ReadRequest::as_str).collect();
+                eprintln!(
+                    "note: no usable answer to {}, so the capture may lack data the car has",
+                    requests.join(", ")
+                );
+            }
             eprint!("commands:   {} answered", summary.answered);
             if summary.timeouts.is_empty() {
                 eprintln!();

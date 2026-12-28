@@ -11,12 +11,12 @@
 //! - Comments are removed unless this tool writes them and they name no vehicle or date.
 //!
 //! Lengths, framing, spacing and timings are kept, so a cleaned transcript still replays.
-//! Only ISO-TP (CAN) replies are understood. Readings such as distances are kept.
+//! Only ISO-TP (CAN) replies are understood. Readings are kept, except for the odometer.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
-use crate::capture::{Ignition, PLAN};
+use crate::capture::{Ignition, ODOMETER, SECTIONS};
 use crate::transcript::{self, escape, unescape};
 
 /// The VIN that replaces every real one.
@@ -266,7 +266,9 @@ fn is_harmless_comment(comment: &str) -> bool {
         .strip_prefix("--- ")
         .and_then(|c| c.strip_suffix(" ---"))
     {
-        return title == "init" || PLAN.iter().any(|s| s.title == title);
+        // The last one is from captures before format 5.
+        return SECTIONS.contains(&title)
+            || matches!(title, "init" | "functional queries (all ECUs)");
     }
     if let Some(ignition) = comment.strip_prefix("ignition: ") {
         return Ignition::ALL
@@ -726,7 +728,11 @@ impl Cleaner {
                     self.calibration_id(id);
                 }
             }
-            [0x41..=0x47 | 0x4A, ..] => {}
+            // An odometer reading is close to unique. If it was asked for together with other
+            // signals, there is no telling where it is, so they are all zeroed.
+            [0x41 | 0x42, rest @ ..]
+                if rest.first() != Some(&ODOMETER) && !request[1..].contains(&ODOMETER) => {}
+            [0x43..=0x47 | 0x4A, ..] => {}
             // The ECU's error reply: the mode asked for and a reason.
             [0x7F, mode, _] if request.first() == Some(mode) => {}
             [0x7F, ..] => return Err("error reply isn't laid out as expected"),

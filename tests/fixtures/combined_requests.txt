@@ -1,0 +1,60 @@
+# Real session via `evoke-obd raw --init --record`, engine running, first vehicle.
+# Asks the engine ECU for one, three and six signals per request, then for the freeze-frame
+# support mask and the code that triggered it. Holds no VIN, calibration IDs or date.
+> ATZ
+< ATZ\r\r\rELM327 v1.4b\r\r
+# first data 1 ms, complete 881 ms
+> ATE0
+< ATE0\rOK\r\r
+# first data 15 ms, complete 15 ms
+> ATL0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATS1
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATH0
+< OK\r\r
+# first data 15 ms, complete 15 ms
+> ATH1
+< OK\r\r
+# first data 9 ms, complete 9 ms
+> 0100
+< 7E9 06 41 00 98 1A 80 13 \r7E8 06 41 00 FE 3F A8 13 \r\r
+# first data 6 ms, complete 118 ms
+> ATSH 7E0
+< OK\r\r
+# first data 6 ms, complete 6 ms
+> ATCRA 7E8
+< OK\r\r
+# first data 14 ms, complete 14 ms
+> 010C
+< 7E8 04 41 0C 13 51 \r\r
+# first data 7 ms, complete 119 ms
+> 010C0D04
+< 7E8 10 08 41 0C 13 1B 0D 00 \r7E8 21 04 50 00 00 00 00 00 \r\r
+# first data 20 ms, complete 52 ms
+> 010C0D040B1006
+< 7E8 10 0F 41 0C 13 02 0D 00 \r7E8 21 04 50 0B 23 10 02 56 \r7E8 22 06 81 00 00 00 00 00 \r\r
+# first data 12 ms, complete 60 ms
+> 010C
+< 7E8 04 41 0C 12 C1 \r\r
+# first data 21 ms, complete 37 ms
+> 010C0D04
+< 7E8 10 08 41 0C 12 9E 0D 00 \r7E8 21 04 4E 00 00 00 00 00 \r\r
+# first data 19 ms, complete 51 ms
+> 010C0D040B1006
+< 7E8 10 0F 41 0C 12 5D 0D 00 \r7E8 21 04 4E 0B 21 10 02 21 \r7E8 22 06 80 00 00 00 00 00 \r\r
+# first data 15 ms, complete 47 ms
+> 020000
+< 7E8 07 42 00 00 7E 3F 80 03 \r\r
+# first data 19 ms, complete 35 ms
+> 020200
+< 7E8 05 42 02 00 03 04 \r\r
+# first data 19 ms, complete 35 ms
+> ATAR
+< OK\r\r
+# first data 8 ms, complete 8 ms
+> ATSH 7DF
+< OK\r\r
+# first data 7 ms, complete 7 ms

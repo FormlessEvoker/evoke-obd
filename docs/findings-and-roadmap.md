@@ -282,7 +282,8 @@ committing it.
 - Make, model, year, date and any comment the tool doesn't recognize are removed.
 - Lengths, layout and timings are kept, so the copy still replays.
 - **If part of a reply can't be read, nothing is written** and the line numbers are listed.
-  That includes incomplete replies, bus monitoring and non-CAN cars.
+  That includes incomplete replies, commands it doesn't know (they can hold data too), bus
+  monitoring and non-CAN cars.
 - Without `-o`, the copy is named `deidentified.txt`, because `capture` puts the vehicle and
   date in its file names.
 - Adaptive capture may request new kinds of vehicle information. They are zeroed until

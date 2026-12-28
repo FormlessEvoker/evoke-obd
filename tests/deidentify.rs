@@ -173,6 +173,14 @@ fn zeroes_vehicle_information_it_does_not_know() {
         ),
         ("STSN", "110012345678", "000000000000"),
         ("AT@2", "MY CAR", "00 000"),
+        (
+            "ATI",
+            "ELM327 v1.4b / MY CAR / ZZ-9876",
+            "000000 00.00 / 00 000 / 00-0000",
+        ),
+        ("ATI", VIN, "00000000000000000"),
+        ("ATI", "7E8 21 5A 5A ", "000 00 00 00 "),
+        ("ATDP", "MY CAR", "00 000"),
     ] {
         let (text, cleaned) = clean(&exchange(command, &[reply.into()]));
         assert_eq!(text, exchange(command, &[expected.into()]));
@@ -185,7 +193,7 @@ fn keeps_harmless_replies() {
     for (command, reply) in [
         ("0900", "7E8 06 49 00 55 40 00 00 "),
         ("0901", "49 01 05 "),
-        ("0101", "7E8 06 41 01 81 07 E5 00 AA "),
+        ("0101", "7E8 06 41 01 81 07 E5 00 00 "),
         ("010C0D", "SEARCHING...41 0C 0E 04 0D 00 "),
         ("03", "7E8 04 43 01 03 04 \\r7E9 02 43 00 "),
         ("22F190", "7E8 03 7F 22 31 "),
@@ -194,7 +202,12 @@ fn keeps_harmless_replies() {
         ("ATDPN", "A6"),
         ("ATRV", "14.2V"),
         ("ATI", "ELM327 v1.4b"),
-        ("STFOO", "?"),
+        ("ATSTFF", "?"),
+        ("ATDP", "AUTO, ISO 15765-4 (CAN 11/500)"),
+        ("ATIGN", "ON"),
+        ("STI", "STN2232 v5.12.4"),
+        ("0100", "BUS INIT: ...ERROR"),
+        ("0100", "SEARCHING...\\rSTOPPED"),
     ] {
         let text = exchange(command, &[reply.into()]);
         assert_eq!(clean(&text).0, text);
@@ -204,11 +217,11 @@ fn keeps_harmless_replies() {
 #[test]
 fn zeroes_leftovers_in_unused_bytes() {
     // The end of a VIN reply, left in the ECU's buffer.
-    let (text, _) = clean(&exchange("010D", &["7E8 03 41 0D 00 39 38 37 36 ".into()]));
-    assert_eq!(
-        text,
-        exchange("010D", &["7E8 03 41 0D 00 00 00 00 00 ".into()])
-    );
+    for left in ["39 38 37 36", "39 39 39 39", "39"] {
+        let reply = |unused: &str| exchange("010D", &[format!("7E8 03 41 0D 00 {unused} ")]);
+        let zeros = vec!["00"; left.split(' ').count()].join(" ");
+        assert_eq!(clean(&reply(left)).0, reply(&zeros));
+    }
 }
 
 #[test]
@@ -228,8 +241,12 @@ fn refuses_what_it_cannot_read() {
         ("0902", "AB CD <DATA ERROR".into()),
         ("0902", "something else".into()),
         ("010C", "7E8 04 62 0C 0E 04 ".into()),
-        ("ATI", vin[0].clone()),
-        ("ATI", VIN.into()),
+        ("0902", "BUS INIT: MY CAR OK".into()),
+        ("0902", "BUS INIT: MY CAR ERROR".into()),
+        ("0902", "SEARCHING MY CAR".into()),
+        ("0902", "7F 09 31 31 5A 5A 5A 5A ".into()),
+        ("0902", "7F 01 31 ".into()),
+        ("0800", "48 6B 10 48 00 00 00 00 00 9A ".into()),
     ] {
         assert_eq!(
             refused_lines(&exchange(command, &[reply])),
@@ -237,7 +254,19 @@ fn refuses_what_it_cannot_read() {
             "{command}"
         );
     }
-    for command in ["ATMA", "STMA", "AT@3 MYCAR", VIN, "my car"] {
+    for command in [
+        "ATMA",
+        "STMA",
+        "AT@3 MYCAR",
+        "ATMYCAR",
+        VIN,
+        "my car",
+        "2EF190414C494345",
+        "2EF19031",
+        "0101414C49434531",
+        "STPX H:7E0, D:2EF190315A5A5A5A",
+        "STPX H:7E0, D:0902, X:MYCAR",
+    ] {
         assert_eq!(refused_lines(&exchange(command, &["?".into()])), [1]);
     }
     assert!(matches!(
@@ -323,4 +352,38 @@ fn command_writes_a_new_file_and_keeps_the_original() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains(VIN));
     assert_eq!(count(), 3, "nothing written after a refusal");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn refuses_different_replies_mixed_together_with_headers_off() {
+    let counters = numbered(&[&[0x49, 0x08, 0x08][..], &[0; 17]].concat());
+    let vin = numbered(&vin_payload(VIN));
+    let lines = [
+        &counters[0],
+        &counters[1],
+        &vin[0],
+        &vin[1],
+        &vin[2],
+        &counters[2],
+    ];
+    let lines: Vec<String> = lines
+        .into_iter()
+        .chain([&vin[3], &counters[3]])
+        .cloned()
+        .collect();
+    assert_eq!(refused_lines(&exchange("0902", &lines)), [2]);
+}
+
+#[test]
+fn cleaning_twice_changes_nothing_with_many_calibration_ids() {
+    let text: String = (0..120)
+        .map(|i| {
+            let id = format!("ZZ-{i:03}-LONG-ID00");
+            exchange(
+                "0904",
+                &frames("7E8", &id_payload(&[&id.as_bytes()[..16]]), 0),
+            )
+        })
+        .collect();
+    assert_eq!(clean(&text).1.calibration_ids, 120);
 }

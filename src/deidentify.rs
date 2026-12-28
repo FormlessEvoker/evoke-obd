@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
-use crate::adapter::Response;
 use crate::capture::{Ignition, PLAN};
 use crate::transcript::{self, escape, unescape};
 
@@ -31,13 +30,105 @@ const HEADER: [&str; 2] = [
     "# information zeroed, and comments that could name the vehicle or date removed.",
 ];
 
-/// Adapter commands whose replies describe only the adapter model, voltage or protocol.
-const HARMLESS_ADAPTER_REPLIES: &[&str] = &[
-    "ATZ", "ATWS", "ATD", "ATI", "AT@1", "ATRV", "ATIGN", "ATDP", "ATDPN", "STI", "STDI",
+/// Adapter commands that may appear, with the most hex digits that can follow each. Others
+/// are refused, since a command can hold data too.
+const ADAPTER_COMMANDS: &[(&str, usize)] = &[
+    ("ATZ", 0),
+    ("ATWS", 0),
+    ("ATD", 1),
+    ("ATI", 0),
+    ("AT@1", 0),
+    ("AT@2", 0),
+    ("ATRV", 0),
+    ("ATIGN", 0),
+    ("ATDP", 0),
+    ("ATDPN", 0),
+    ("ATE", 1),
+    ("ATL", 1),
+    ("ATS", 1),
+    ("ATH", 1),
+    ("ATM", 1),
+    ("ATR", 1),
+    ("ATV", 1),
+    ("ATCAF", 1),
+    ("ATCFC", 1),
+    ("ATAL", 0),
+    ("ATNL", 0),
+    ("ATAT", 1),
+    ("ATST", 2),
+    ("ATSW", 2),
+    ("ATSP", 2),
+    ("ATTP", 2),
+    ("ATPC", 0),
+    ("ATPPS", 0),
+    ("ATLP", 0),
+    ("ATBD", 0),
+    ("ATCS", 0),
+    ("ATAR", 0),
+    ("ATCP", 2),
+    ("ATCEA", 2),
+    ("ATSH", 8),
+    ("ATCRA", 8),
+    ("ATCF", 8),
+    ("ATCM", 8),
+    ("ATFCSH", 8),
+    ("ATFCSM", 1),
+    ("STI", 0),
+    ("STDI", 0),
+    ("STDIX", 0),
+    ("STSN", 0),
+    ("STMFR", 0),
+    ("STP", 2),
+    ("STPR", 0),
+    ("STPRS", 0),
+    ("STPO", 0),
+    ("STPC", 0),
+    ("STPTO", 5),
+    ("STFAC", 0),
 ];
 
 /// Commands that print all bus traffic, which this can't check.
 const MONITOR_COMMANDS: &[&str] = &["ATMA", "ATMR", "ATMT", "ATMP", "STM"];
+
+/// Everything the adapter says that isn't data, apart from `ERRxx` and `SEARCHING...`.
+const MESSAGES: &[&str] = &[
+    "OK",
+    "?",
+    "NO DATA",
+    "UNABLE TO CONNECT",
+    "CAN ERROR",
+    "BUS BUSY",
+    "BUS ERROR",
+    "BUFFER FULL",
+    "DATA ERROR",
+    "<DATA ERROR",
+    "RX ERROR",
+    "<RX ERROR",
+    "FB ERROR",
+    "STOPPED",
+    "LV RESET",
+    "LP ALERT",
+    "ACT ALERT",
+    "BUS INIT: OK",
+    "BUS INIT: ...OK",
+    "BUS INIT: ERROR",
+    "BUS INIT: ...ERROR",
+];
+
+/// What `ATDP` can answer, without the `AUTO, ` before it.
+const PROTOCOLS: &[&str] = &[
+    "AUTO",
+    "SAE J1850 PWM",
+    "SAE J1850 VPW",
+    "ISO 9141-2",
+    "ISO 14230-4 (KWP 5BAUD)",
+    "ISO 14230-4 (KWP FAST)",
+    "ISO 15765-4 (CAN 11/500)",
+    "ISO 15765-4 (CAN 29/500)",
+    "ISO 15765-4 (CAN 11/250)",
+    "ISO 15765-4 (CAN 29/250)",
+    "SAE J1939 (CAN 29/250)",
+];
 
 /// A cleaned transcript and what was changed in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,11 +255,10 @@ fn with_body(line: &str, new: &[char]) -> String {
 /// Whether a comment is one this tool writes that says nothing about the car or the date.
 /// `discarded:` comments aren't, since they hold parts of replies.
 fn is_harmless_comment(comment: &str) -> bool {
-    let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     let is_timing = |s: &str| match s.split(' ').collect::<Vec<_>>().as_slice() {
-        ["complete", total, "ms"] => is_number(total),
+        ["complete", total, "ms"] => is_digits(total, 9),
         ["first", "data", first, "ms,", "complete", total, "ms"] => {
-            is_number(first) && is_number(total)
+            is_digits(first, 9) && is_digits(total, 9)
         }
         _ => false,
     };
@@ -186,26 +276,16 @@ fn is_harmless_comment(comment: &str) -> bool {
     if let Some(late) = comment.strip_prefix("late reply, ") {
         return late.strip_suffix("; not used").is_some_and(is_timing);
     }
-    // Versions only: no room for a name.
-    let is_version = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     if let Some(version) = comment.strip_prefix("tool: evoke-obd ") {
         return is_version(version);
     }
     if let Some(format) = comment.strip_prefix("evoke-obd capture (format ") {
         return format.strip_suffix(')').is_some_and(is_version);
     }
-    if let Some(adapter) = comment.strip_prefix("adapter: ELM327 v") {
-        let (elm, stn) = adapter.split_once(" / ").unwrap_or((adapter, "not STN"));
-        let is_model = |s: &str| {
-            s.len() <= 8
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || b".vabc".contains(&b))
-        };
-        return is_model(elm)
-            && (stn == "not STN"
-                || stn
-                    .strip_prefix("STN")
-                    .is_some_and(|s| s.split(' ').all(is_model)));
+    if let Some(adapter) = comment.strip_prefix("adapter: ") {
+        return adapter
+            .split_once(" / ")
+            .is_some_and(|(elm, stn)| is_elm_id(elm) && (stn == "not STN" || is_stn_id(stn)));
     }
     matches!(
         comment,
@@ -220,39 +300,94 @@ fn is_adapter_command(command: &str) -> bool {
     (command.starts_with("AT") || command.starts_with("ST")) && !command.starts_with("STPX")
 }
 
+/// `ELM327 v1.4b`
+fn is_elm_id(text: &str) -> bool {
+    text.strip_prefix("ELM327 v").is_some_and(is_version)
+}
+
+/// `STN2232 v5.12.4`
+fn is_stn_id(text: &str) -> bool {
+    text.strip_prefix("STN")
+        .and_then(|s| s.split_once(" v"))
+        .is_some_and(|(model, version)| is_digits(model, 4) && is_version(version))
+}
+
+/// Up to three short numbers and a letter: `5.12.4`, `1.4b`.
+fn is_version(text: &str) -> bool {
+    let numbers = text.strip_suffix(|c: char| c.is_ascii_lowercase());
+    let parts: Vec<&str> = numbers.unwrap_or(text).split('.').collect();
+    parts.len() <= 3 && parts.iter().all(|p| is_digits(p, 3))
+}
+
+fn is_digits(text: &str, max: usize) -> bool {
+    (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex(text: &str, max: usize) -> bool {
+    text.len() <= max && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `line` is what the adapter should answer to `command`. Such replies describe only
+/// the adapter model, voltage or protocol.
+fn is_expected_adapter_reply(command: &str, line: &str) -> bool {
+    match command {
+        "ATZ" | "ATWS" | "ATI" => is_elm_id(line),
+        "STI" => is_stn_id(line),
+        "ATRV" => line
+            .strip_suffix('V')
+            .and_then(|v| v.split_once('.'))
+            .is_some_and(|(whole, tenths)| is_digits(whole, 2) && is_digits(tenths, 2)),
+        "ATIGN" => matches!(line, "ON" | "OFF"),
+        "ATDP" => PROTOCOLS.contains(&line.strip_prefix("AUTO, ").unwrap_or(line)),
+        "ATDPN" => is_hex(line.strip_prefix('A').unwrap_or(line), 1),
+        _ => false,
+    }
+}
+
 fn check_command(command: &str) -> Result<(), &'static str> {
     if MONITOR_COMMANDS.iter().any(|m| command.starts_with(m)) {
         return Err("bus monitoring can show anything the car sends");
     }
-    // AT@3 stores text in the adapter; other long commands may hold data too.
-    let readable = if command.starts_with("STPX") {
-        !has_plain_vin(command)
+    let known = if let Some(options) = command.strip_prefix("STPX") {
+        options
+            .split(',')
+            .all(|option| match option.split_once(':') {
+                Some(("H", header)) => is_hex(header, 8),
+                Some(("D", data)) => is_known_request(data),
+                Some(("R" | "T" | "L", number)) => is_digits(number, 5),
+                _ => false,
+            })
     } else if is_adapter_command(command) {
-        !command.starts_with("AT@3") && command.len() <= 20
+        ADAPTER_COMMANDS.iter().any(|(name, max)| {
+            command
+                .strip_prefix(name)
+                .is_some_and(|arg| is_hex(arg, *max))
+        })
     } else {
-        // At most 8 data bytes, and an optional digit for the expected reply count.
-        command.len() <= 17 && command.bytes().all(|b| b.is_ascii_hexdigit())
+        is_known_request(command)
     };
-    if readable && !has_plain_vin_text(command) {
+    if known {
         Ok(())
     } else {
         Err("unfamiliar command, which may hold data")
     }
 }
 
-fn has_plain_vin(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
-        w.len() == 17
-            && w != FAKE_VIN
-            && w.bytes().any(|b| b.is_ascii_digit())
-            && w.bytes()
-                .all(|b| b.is_ascii_alphanumeric() && !b"IOQioq".contains(&b))
-    })
-}
-
-/// Like [`has_plain_vin`], but a plain request of hex digits isn't a VIN.
-fn has_plain_vin_text(text: &str) -> bool {
-    has_plain_vin(text) && !text.bytes().all(|b| b.is_ascii_hexdigit())
+/// Whether `request` is a read whose parameters only say what to read.
+fn is_known_request(request: &str) -> bool {
+    if !is_hex(request, usize::MAX) || request.len() < 2 {
+        return false;
+    }
+    let (mode, parameters) = request.split_at(2);
+    // An odd digit at the end is the number of replies to wait for.
+    let count = parameters.len() / 2;
+    match mode {
+        "03" | "04" | "07" | "0A" => count == 0,
+        "01" | "02" | "06" => (1..=6).contains(&count),
+        "05" | "22" => count == 2,
+        "08" | "09" | "1A" | "21" => count == 1,
+        _ => false,
+    }
 }
 
 /// One data byte and the positions of its two digits in the reply.
@@ -280,19 +415,15 @@ enum Line {
 
 /// Read the line at `start..end` of `reply`.
 fn read_line(reply: &[char], mut start: usize, end: usize) -> Line {
-    const SEARCHING: &str = "SEARCHING...";
     let text = |from: usize| reply[from..end].iter().collect::<String>();
     // The answer can follow on the same line.
-    if text(start).starts_with(SEARCHING) {
-        start += SEARCHING.len();
+    if let Some(rest) = text(start).strip_prefix("SEARCHING") {
+        start += "SEARCHING".len() + rest.chars().take_while(|&c| c == '.').count();
     }
     let line = text(start);
     let line = line.trim();
-    let is_message = !matches!(Response::parse("", line), Response::Text(l) if !l.is_empty());
-    // Data can share a line with a message (`7E8 ... <DATA ERROR`). A message on its own has
-    // no more digits than `ERR94`.
-    let is_message = is_message && line.find('<').unwrap_or(0) == 0;
-    if is_message && line.bytes().filter(u8::is_ascii_digit).count() <= 2 {
+    let is_error_code = line.strip_prefix("ERR").is_some_and(|n| is_digits(n, 2));
+    if line.is_empty() || MESSAGES.contains(&line) || is_error_code {
         return Line::Message;
     }
 
@@ -370,6 +501,11 @@ impl Partial {
         self.next = (self.next + 1) % 16;
     }
 
+    /// The mode and the item it answers with.
+    fn kind(&self) -> Vec<u8> {
+        self.data.iter().take(2).map(|b| b.value).collect()
+    }
+
     fn is_complete(&self) -> bool {
         self.data.len() >= self.length
     }
@@ -390,8 +526,9 @@ fn reassemble(lines: Vec<Line>) -> Result<Vec<Message>, &'static str> {
 
     let mut done = Vec::new();
     let mut by_header: BTreeMap<String, Partial> = BTreeMap::new();
-    // With headers off, frames don't say which ECU sent them. Taking them in order may mix
-    // up two ECUs, but their bytes are all accounted for either way.
+    // With headers off, frames don't say which ECU sent them. They are taken in order, which
+    // may mix up two ECUs. That is only safe if both answers are of the same kind, so that
+    // every byte is treated the same either way.
     let mut unnamed: Vec<Partial> = Vec::new();
     let mut lengths = VecDeque::new();
     for line in lines {
@@ -412,10 +549,13 @@ fn reassemble(lines: Vec<Line>) -> Result<Vec<Message>, &'static str> {
                 });
             }
             Line::Indexed(index, data) => {
-                let partial = unnamed
+                let mut waiting = unnamed
                     .iter_mut()
-                    .find(|p| !p.is_complete() && p.next == index)
-                    .ok_or(INCOMPLETE)?;
+                    .filter(|p| !p.is_complete() && p.next == index);
+                let partial = waiting.next().ok_or(INCOMPLETE)?;
+                if waiting.any(|p| p.kind() != partial.kind()) {
+                    return Err("different replies are mixed together, with headers off");
+                }
                 partial.add(data);
             }
             Line::Headed(header, frame) => {
@@ -492,39 +632,27 @@ impl Cleaner {
             spans.remove(0);
         }
 
-        let lines = spans.iter().map(|&(s, e)| read_line(reply, s, e));
         if !is_adapter_command(command) {
+            let lines = spans.iter().map(|&(s, e)| read_line(reply, s, e));
             for message in reassemble(lines.collect())? {
                 self.message(command, reply, &message)?;
             }
             return Ok(());
         }
 
-        let lines: Vec<Line> = lines.collect();
-        let is_harmless = HARMLESS_ADAPTER_REPLIES.contains(&command);
         let mut changed = false;
-        for (line, &(start, end)) in lines.iter().zip(&spans) {
-            match line {
-                Line::Message => {}
-                _ if !is_harmless => {
-                    for c in &mut reply[start..end] {
-                        if c.is_alphanumeric() && *c != '0' {
-                            *c = '0';
-                            changed = true;
-                        }
-                    }
+        for &(start, end) in &spans {
+            let line: String = reply[start..end].iter().collect();
+            if matches!(read_line(reply, start, end), Line::Message)
+                || is_expected_adapter_reply(command, line.trim())
+            {
+                continue;
+            }
+            for c in &mut reply[start..end] {
+                if c.is_alphanumeric() && *c != '0' {
+                    *c = '0';
+                    changed = true;
                 }
-                Line::Headed(..) | Line::Indexed(..) => {
-                    return Err("vehicle data in reply to an adapter command");
-                }
-                // `ATDPN` answers `A6`.
-                Line::Bare(bytes) if bytes.len() > 1 => {
-                    return Err("vehicle data in reply to an adapter command");
-                }
-                _ if has_plain_vin(&reply[start..end].iter().collect::<String>()) => {
-                    return Err("looks like a VIN");
-                }
-                _ => {}
             }
         }
         self.blanked += usize::from(changed);
@@ -557,22 +685,19 @@ impl Cleaner {
         if !answers_request && !matches!(sid, 0x49 | 0x7F) {
             return Err("reply doesn't match the request");
         }
+        if values.starts_with(&[0x48, 0x6B]) {
+            return Err("replies from non-CAN cars can't be read");
+        }
 
         let mut new = values.clone();
-        let mut identifying = true;
         match values.as_slice() {
             // Support masks: a multiple of 0x20, then four bytes, possibly repeated.
             [0x49, masks @ ..]
                 if !masks.is_empty()
                     && masks.len() % 5 == 0
-                    && masks.chunks(5).all(|m| m[0] % 0x20 == 0) =>
-            {
-                identifying = false;
-            }
+                    && masks.chunks(5).all(|m| m[0] % 0x20 == 0) => {}
             // How many messages the next item takes, and in-use performance counters.
-            [0x49, 0x01 | 0x03 | 0x05 | 0x07 | 0x09, _] | [0x49, 0x08 | 0x0B, ..] => {
-                identifying = false;
-            }
+            [0x49, 0x01 | 0x03 | 0x05 | 0x07 | 0x09, _] | [0x49, 0x08 | 0x0B, ..] => {}
             [0x49, 0x02, rest @ ..] => {
                 if rest.len() != 18 || rest[0] != 1 {
                     return Err("VIN reply isn't laid out as expected");
@@ -588,7 +713,10 @@ impl Cleaner {
                     self.calibration_id(id);
                 }
             }
-            [0x41..=0x47 | 0x4A | 0x7F, ..] => identifying = false,
+            [0x41..=0x47 | 0x4A, ..] => {}
+            // The ECU's error reply: the mode asked for and a reason.
+            [0x7F, mode, _] if request.first() == Some(mode) => {}
+            [0x7F, ..] => return Err("error reply isn't laid out as expected"),
             _ => {
                 // Keep the mode, what repeats the request, and zero the rest.
                 let kept = values[1..]
@@ -605,10 +733,8 @@ impl Cleaner {
             byte.write(reply, value);
         }
         // Unused bytes can be left over from the ECU's previous reply.
-        if identifying || padding.windows(2).any(|p| p[0].value != p[1].value) {
-            for byte in padding {
-                byte.write(reply, 0);
-            }
+        for byte in padding {
+            byte.write(reply, 0);
         }
         Ok(())
     }
@@ -617,8 +743,12 @@ impl Cleaner {
     fn calibration_id(&mut self, id: &mut [u8]) {
         let used = id.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
         let id = &mut id[..used];
+        // The number may be cut short, along with the rest.
+        let number = id.strip_prefix(b"TS").unwrap_or_default();
+        let number = number.iter().take_while(|b| b.is_ascii_digit());
+        let number = String::from_utf8_lossy(&number.copied().collect::<Vec<_>>()).parse();
         let is_fake = EARLIER_FAKE_IDS.iter().any(|&f| f == id)
-            || (1..100).any(|n| fake_calibration_id(n)[..used] == *id);
+            || fake_calibration_id(number.unwrap_or(1))[..used] == *id;
         if is_fake {
             return;
         }

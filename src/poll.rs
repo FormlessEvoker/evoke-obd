@@ -267,8 +267,8 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
 
     fn connect(&mut self) -> Result<(), PollError> {
         self.elm.init()?;
-        // One from before the session doesn't matter: everything is set up again.
-        self.elm.take_low_voltage_reset();
+        // That was a restart too. Only later ones matter.
+        self.elm.take_restarted();
         self.elm.expect_ok("ATH1")?;
         self.elm.expect_ok("ATSP0")?;
         // Sent to all ECUs: the adapter uses it to find the protocol.
@@ -428,9 +428,8 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
             (self.on_event)(Event::Late(late));
         }
         recovered?;
-        // The adapter restarted, during this or the previous request. Its settings are gone,
-        // so requests would go to all ECUs.
-        if self.elm.take_low_voltage_reset() {
+        // The adapter's settings are gone then, so requests would go to all ECUs.
+        if self.elm.take_restarted() {
             self.failures = MAX_FAILURES;
         }
         self.check_alive()?;
@@ -440,15 +439,7 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
         // time and added to `now`, which may be simulated.
         let (called, now) = (Instant::now(), self.clock.now());
         let mut sent = now;
-        let result = self.elm.exchange(request.as_str());
-        let raw = match &result {
-            Ok(reply) => &reply.text,
-            Err(CommandError::Timeout { partial, .. }) => partial,
-            Err(_) => "",
-        };
-        // The setup turned echo off, so the adapter has restarted since.
-        let echoed = raw.trim_start().starts_with(request.as_str());
-        let (event, outcome) = match result {
+        let (event, outcome) = match self.elm.exchange(request.as_str()) {
             Ok(reply) => {
                 sent = now + (reply.timing.sent - called);
                 let request = request.clone();
@@ -488,9 +479,6 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
         } else {
             self.failures += 1;
             self.pacer.failed(self.clock.now());
-        }
-        if echoed {
-            self.failures = MAX_FAILURES;
         }
         (self.on_event)(event);
         Ok(outcome)

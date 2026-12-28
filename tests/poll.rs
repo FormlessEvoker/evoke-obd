@@ -329,6 +329,20 @@ fn an_adapter_restart_ends_the_session() {
     assert_eq!(last, "06A2");
 }
 
+/// The session ended, and `after` it only sent `requests` more to the car.
+fn assert_ended_after(log: &Log, after: &str, requests: usize) {
+    assert!(
+        matches!(log.result, Err(PollError::Lost(_))),
+        "{:?}",
+        log.result
+    );
+    let at = log.sent.iter().position(|c| c == after).unwrap();
+    let sent = &log.sent[at + 1..];
+    let count = sent.iter().filter(|c| !c.starts_with("AT")).count();
+    assert_eq!(count, requests, "{sent:?}");
+    log.assert_addressing_restored();
+}
+
 #[test]
 fn nothing_is_asked_after_a_restart_reported_late() {
     for parts in [
@@ -337,39 +351,52 @@ fn nothing_is_asked_after_a_restart_reported_late() {
         ["LV RE", "SET\r\r>", ""],
         ["", "", "LV RESET\r\r>"],
         ["LV RE", "", "SET\r\r>"],
+        // After the reply.
+        ["", "NO DATA\r\r>LV RESET\r\r>", ""],
+        // Not reported, but echo is on again.
+        ["06A2\rSEARCHING...", "", ">"],
+        ["06", "A2\rNO DATA\r\r>", ""],
+        ["06", "", "A2\rSTOPPED\r\r>"],
     ] {
         let mut car = first_car();
         car.delayed = Some(("06A2", parts));
         let log = poll(car, &PollConfig::default(), 60);
-        assert!(matches!(log.result, Err(PollError::Lost(_))), "{parts:?}");
-        let at = log.sent.iter().position(|c| c == "06A2").unwrap();
-        let after = &log.sent[at + 1..];
-        assert!(after.iter().all(|c| c.starts_with("AT")), "{after:?}");
+        assert_ended_after(&log, "06A2", 0);
         let late = |(_, e): &(_, Event)| matches!(e, Event::Late(_));
         assert_eq!(
             log.events.iter().any(late),
             !parts[1].is_empty(),
             "{parts:?}"
         );
-        log.assert_addressing_restored();
     }
 }
 
 #[test]
-fn an_unnoticed_restart_ends_the_session_after_one_request() {
-    let mut idle = first_car();
-    idle.restarts_after = Some("06A2");
-    // Restarted before `06A2`, which then times out after its echo.
-    let mut times_out = first_car();
-    times_out.delayed = Some(("06A2", ["06A2\rSEARCHING...", "", ">"]));
-    for (car, expected) in [(idle, 1), (times_out, 0)] {
-        let log = poll(car, &PollConfig::default(), 60);
-        assert!(matches!(log.result, Err(PollError::Lost(_))));
-        let at = log.sent.iter().position(|c| c == "06A2").unwrap();
-        let after = log.sent[at + 1..].iter().filter(|c| !c.starts_with("AT"));
-        assert_eq!(after.count(), expected, "{:?}", &log.sent[at..]);
-        log.assert_addressing_restored();
-    }
+fn nothing_is_asked_after_a_restart_reported_behind_a_reply() {
+    let mut car = first_car();
+    *car.replies.get_mut("06A2").unwrap() += ">LV RESET\r\r";
+    let log = poll(car, &PollConfig::default(), 60);
+    assert_ended_after(&log, "06A2", 0);
+    assert!(log.all_samples());
+}
+
+#[test]
+fn an_unnoticed_restart_ends_the_session_at_the_next_echo() {
+    // Of the next request, which can't be avoided.
+    let mut car = first_car();
+    car.restarts_after = Some("06A2");
+    assert_ended_after(&poll(car, &PollConfig::default(), 60), "06A2", 1);
+
+    // Of the command that checks whether the adapter is back in step.
+    let mut car = first_car();
+    car.restarts_after = Some("06A2");
+    car.silent.insert("06A2", 1);
+    assert_ended_after(&poll(car, &PollConfig::default(), 60), "06A2", 0);
+
+    // Of the last command of the setup.
+    let mut car = first_car();
+    car.restarts_after = Some("ATSH 7E0");
+    assert_ended_after(&poll(car, &PollConfig::default(), 60), "ATSH 7E0", 0);
 }
 
 /// Real time, except that waiting for the next request takes none.

@@ -143,10 +143,6 @@ impl Car {
         if self.restarted {
             reply = format!("{command}\r{}", reply.replace("7E8 ", ""));
         }
-        if self.restarts_after == Some(command) {
-            self.restarted = true;
-            self.only_engine = false;
-        }
         self.output.extend(reply.bytes());
         self.output.push_back(b'>');
     }
@@ -165,6 +161,10 @@ impl Transport for Car {
                 let command = command.trim().to_string();
                 self.sent.push(command.clone());
                 self.answer(&command);
+                if self.restarts_after == Some(command.as_str()) {
+                    self.restarted = true;
+                    self.only_engine = false;
+                }
                 if self.drops_on.take_if(|c| *c == command).is_some() {
                     self.output.clear();
                     return Err(io::Error::other("link dropped"));

@@ -15,6 +15,9 @@ ELM327/STN adapter. Implemented so far:
   back in step with the adapter before sending anything else (section 6).
 - `capture`: labelled, read-only capture runs (section 4).
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`.
+- CI on pull requests and `main`: formatting, clippy, tests and a build for a 64-bit
+  Raspberry Pi. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
+  fake one, or names the vehicle or date. It doesn't check calibration IDs.
 
 Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handling).
 `tests/capture.rs` replays a de-identified real capture; `tests/replay.rs` still uses
@@ -248,13 +251,24 @@ front.
   a requirement.
 - No phone, permanent connectivity or third-party cloud is needed.
 
-**Structure.**
-- The library owns the adapter, the polling session (schedule, timeouts, recovery) and
-  later the OBD decoders. The adapter handles one request at a time and keeps its settings
-  between requests, so a single process owns the port.
-- The logger owns storage and files.
-- On the Pi it is one Rust binary run by systemd. Elixir there (supervising the binary
-  through a Port, or under Nerves) was considered and dropped: it adds parts without
+**Structure.** Three parts in this repository, as separate crates of one Cargo workspace:
+
+| Part | Owns |
+|---|---|
+| OBD library | The adapter, recovery, timed polling, checking replies, and later the decoders. It hands back samples and errors |
+| `evoke-obd` CLI | `ports`, `info`, `raw` and `capture` |
+| `evoke-obd-logger` | Which signals to poll and how often, log files, boot IDs, wall-clock time, the status light and running under systemd |
+
+- The library knows nothing about log files, drives or the Pi. The logger never builds an
+  adapter command: it asks for signals, and the library offers only read requests, which
+  keeps the "never clear codes" rule in one place.
+- The adapter handles one request at a time and keeps its settings between requests, so a
+  single process owns the port.
+- Build polling in the library first, and create the logger crate when work on storage
+  starts. Separate repositories would only make sense if others start using the library or
+  the two need separate releases.
+- On the Pi the logger is one Rust binary run by systemd. Elixir there (supervising the
+  binary through a Port, or under Nerves) was considered and dropped: it adds parts without
   solving a current problem. A NIF was rejected because a native crash can take down the
   whole VM. Elixir remains an option for the home server.
 
@@ -290,18 +304,34 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    the requested signal, and log a mismatch as an error. Slow down after timeouts and
    errors, up to a fixed maximum rate that is never exceeded. Restore addressing on exit,
    as `capture` does.
-3. Storage in SQLite, using small, fully synced transactions so that a power cut loses only
-   the last few seconds. Each sample holds the request, raw reply or timeout, a boot ID,
-   wall-clock time, and the monotonic times when the request was sent, the first data
-   arrived and the reply was complete. Each run also records the tool version and adapter,
-   plus a short log of errors, reconnects and restarts. Logs live in a git-ignored folder.
-4. Raspberry Pi 3B on Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on the
-   development machine and copy the binary over, since compiling on a Pi 3B is slow.
+3. Storage in `evoke-obd-logger`, as described under "Log files" below.
+4. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
+   the development machine and copy the binary over, since compiling on a Pi 3B is slow.
 5. Automatic start and status light (below).
 6. First drives. Note each drive's date by hand until the clock module is fitted.
 
 There are no laptop drives: a laptop is for development and, at most, short tests while
 parked.
+
+**Log files.** Line-delimited JSON (LDJSON), one file per run.
+- One record per line. Record types cover run details (tool version, adapter, boot ID),
+  samples, errors (including late replies, reconnects and restarts) and clock changes.
+- A sample holds the request, the raw reply or timeout, wall-clock time, and the monotonic
+  times when the request was sent, the first data arrived and the reply was complete.
+- Append whole lines and force them to the card (`fsync`) every few seconds. Linux can
+  otherwise hold writes in memory for a while, so a power cut would lose more than the
+  last line.
+- Start a new file each run and never reopen an old one, so a damaged file affects only one
+  run. Create it when the first sample arrives, so that booting indoors leaves no empty
+  files. There is no `.part` naming, because almost every run ends with a power cut and
+  would never be renamed.
+- A broken last line is expected: readers skip it and nothing repairs it. A broken line
+  anywhere else is reported, since it could mean card damage.
+- Logs live in a git-ignored folder.
+
+SQLite on the Pi was considered. It also survives power cuts, but the logger only appends,
+and separate files that never change are easier to copy, upload and recover. SQLite remains
+a good place to import logs for analysis (section 8).
 
 **Making sure it runs.**
 - **systemd** starts the logger at boot and restarts it whenever it exits, with the start
@@ -311,7 +341,7 @@ parked.
   engine ECU doesn't answer. It opens the adapter by its fixed `/dev/serial/by-id/` path,
   since `/dev/ttyUSB0` can change.
 - **The status light** shows whether data is being saved. The program blinks it only after
-  a batch has been written, so a crash can't leave it looking healthy:
+  a batch has been forced to the card, so a crash can't leave it looking healthy:
 
 | Light | Meaning |
 |---|---|
@@ -411,8 +441,8 @@ Build the OBD layer against the real transcripts, in this order:
    `capture_engine_running.txt`, plus a de-identified key-off capture, and retire
    `synthetic_elm327_info.txt` from `tests/replay.rs`.
 
-Then decode logged drives and look for trends, on a laptop at first. Decoded values are
-derived from the raw replies and can always be rebuilt.
+Then import the log files into SQLite, decode them and look for trends, on a laptop at
+first. Decoded values are derived from the raw replies and can always be rebuilt.
 
 - Compare like with like: fuel trims at warm idle, time to warm up, voltage while running.
 - Record maintenance as dated events. In particular, treat the engine replacement as a
@@ -426,9 +456,10 @@ power so the logger can finish and shut down. Heat in a parked car matters: supe
 usually tolerate it better than lithium cells, but may not last long enough for an upload.
 It does not remove the boot delay at the start of a drive.
 
-**Upload and home server.** Resumable batches that can be sent twice without creating
-duplicates, and no deletion on the Pi until the server confirms receipt. Wi-Fi where the
-car is parked is unreliable, so uploads must cope with short, broken connections. Hold-up
+**Upload and home server.** A log file from an earlier run never changes, so a file is the
+unit to upload. Uploads must be resumable and safe to repeat without creating duplicates,
+and nothing is deleted from the Pi until the server confirms receipt. Wi-Fi where the car
+is parked is unreliable, so uploads must cope with short, broken connections. Hold-up
 power would widen the window after a drive. The server's design is open until one exists.
 
 ## 10. Possible future work

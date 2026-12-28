@@ -1,7 +1,7 @@
 # Findings and roadmap
 
-Status as of 2026-12-27, after the first captures from real hardware and nine runs of
-`evoke-obd capture`, five of them with mode 06.
+Status as of 2026-12-28, after ten runs of `evoke-obd capture` on the first vehicle, one on
+a second vehicle, and a session that tried combined requests.
 
 ## 1. Where the project stands
 
@@ -163,10 +163,50 @@ Cylinder 4 misfire counts (MID `A5`):
     pending in all six runs. Cylinders 1 to 3 read 0 or 1 throughout. The average rose
     from 209 to 848 between the two sessions.
 
+### Combined requests and a second vehicle
+
+On 2026-12-28 three more recordings were made with capture format 4, which includes timings,
+all with the engine running and without timeouts: a capture and a `raw` session on the first
+vehicle (`tests/fixtures/combined_requests.txt`), and a capture on a second one with six
+cylinders (`tests/fixtures/capture_second_vehicle_running.txt`, de-identified).
+
+| Request to the engine ECU | Time to complete |
+|---|---|
+| One signal (`010C`) | 119 ms the first time, then 37 ms |
+| Three signals (`010C0D04`) | 52 and 51 ms |
+| Six signals (`010C0D040B1006`) | 60 and 47 ms |
+| Unsupported (`NO DATA`) | 111 ms |
+
+23. **One request can ask for six signals.** The reply is a single ISO-TP message with one
+    `41`, then each PID followed by its data, so splitting it needs every PID's length.
+    Six signals take about as long as one. Tried only on the first vehicle, while parked.
+24. **A typical request takes about 47 ms** on both vehicles, so about 20 per second is
+    the ceiling when sent one after another. Times cluster near multiples of 15 ms, which
+    probably comes from the USB serial link. They were measured on a laptop, so the Pi may
+    differ.
+25. **Automatic protocol search takes 3.4 s.** The first `0100` after `ATSP0` showed
+    `SEARCHING...` on both vehicles. That is within the 5 s timeout, but without much
+    room.
+26. **Freeze-frame data works on the first vehicle.** `020200` returned `42 02 00 03 04`,
+    so a frame is stored for P0304. The mask from `020000` (`7E 3F 80 03`) lists PIDs `02`
+    to `07`, `0B` to `11` and `1F`, which include load, coolant temperature, fuel trims
+    and RPM.
+27. **The second vehicle behaves the same way at this level:** 7E8 and 7E9 answer in
+    varying order, `7E0` can be queried alone, and only 7E8 answers mode 06. It had no
+    codes, and no misfires on cylinders 1 to 4.
+28. **What is supported differs per vehicle, and the masks say how.** `06A0` returned `FE`
+    on the second vehicle: MIDs `A1` to `A7`, general misfire data and cylinders 1 to 6.
+    `capture` stops at `A5`, so cylinders 5 and 6 weren't read. Its engine ECU doesn't
+    list intake pressure (`0B`) either.
+29. **A calibration ID reply can hold several IDs.** The second vehicle's engine ECU sent
+    two (`49 04 02`, then 16 bytes each) in six frames, interleaved with 7E9's reply.
+30. **The first vehicle's misfire is still confined to cylinder 4:** 190 in this driving
+    cycle and an average of 860, against 0 to 2 for the other cylinders.
+
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
-noted inline below. Run against a real vehicle nine times (section 3); tested against
+noted inline below. Run against two real vehicles (section 3); tested against
 the de-identified `tests/fixtures/capture_engine_running.txt`.
 
 Goal: make recording a useful, labelled fixture one command.
@@ -219,6 +259,12 @@ Ctrl-C is not handled: an interrupted run leaves its `.tmp-*` file, and the next
 The capture does its own `ATH1` step after `init()`, so the existing `init()` and its
 tests are unchanged.
 
+**Planned: adapt to the vehicle.** The fixed list misses data on other cars (finding 28).
+`capture` should read the support masks and then request everything they list: live signals,
+freeze-frame data, monitor results including every cylinder, and vehicle information. This
+uses the support check from phase 2a. A mask that is missing or times out is noted, and the
+capture carries on. The full-capture test will need new recordings.
+
 **Out of scope for phase 1:** online vehicle lookup, `capture.cfg`, VIN redaction or
 promotion into `tests/fixtures/`, and inferring the scenario from the data.
 
@@ -249,6 +295,9 @@ front.
   mode `04`, one at a time and at a modest rate, and backs off on errors.
 - Power can be lost at any moment, including mid-write. Clean shutdown is a bonus, never
   a requirement.
+- Vehicle-agnostic within reason: ask the car what it supports instead of assuming it, and
+  keep anything specific to one vehicle out of the code. The cars at hand come first, and
+  others are added as real captures show what they need.
 - No phone, permanent connectivity or third-party cloud is needed.
 
 **Structure.** Three parts in this repository, as separate crates of one Cargo workspace:
@@ -290,25 +339,31 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
 ### Phase 2a: first drives
 
 1. Late replies after a timeout. **Implemented** (`src/adapter/sync.rs`), tested against a
-   simulated adapter but not yet on the car. Replies don't say which command they answer, so
-   a late one could be recorded against the next command. After a timeout, the adapter
-   layer waits briefly for the old reply. If none comes, it interrupts the adapter and
-   sends a harmless probe (`ATI`, `ATRV` or `ATDPN`) whose answer can't be confused with an
-   old one. If that fails too, the next command isn't sent and the caller gets an error; it
-   can try again, call `init()` or reopen the port. The adapter is never reset silently,
-   since that would lose the headers and filters.
+   simulated adapter. Normal use works on the car, but no timeout has happened there yet,
+   so the recovery itself is untested on hardware. Replies don't say which command they
+   answer, so a late one could be recorded against the next command. After a timeout, the
+   adapter layer waits briefly for the old reply. If none comes, it interrupts the adapter
+   and sends a harmless probe (`ATI`, `ATRV` or `ATDPN`) whose answer can't be confused
+   with an old one. If that fails too, the next command isn't sent and the caller gets an
+   error; it can try again, call `init()` or reopen the port. The adapter is never reset
+   silently, since that would lose the headers and filters.
    **Rule: a gap is better than a doubtful reading.** A late reply is kept as evidence, with
    its latency, but is never a reading.
-2. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
-   with a schedule per signal. Check that every reply comes from the expected ECU and names
-   the requested signal, and log a mismatch as an error. Slow down after timeouts and
-   errors, up to a fixed maximum rate that is never exceeded. Restore addressing on exit,
-   as `capture` does.
-3. Storage in `evoke-obd-logger`, as described under "Log files" below.
-4. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
+2. Support check, in the library: read the masks per ECU for modes 01, 02, 06 and 09,
+   following the chain (findings 14, 20 and 28). `capture` and the logger both use it.
+   Requests built from the masks must be of a type that can only express reads, so that mode
+   `04` can't be produced, with a test to prove it.
+3. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
+   with a schedule per group of signals. Ask for up to six signals per request (finding 23),
+   and fall back to single requests on a car that doesn't support that. Check that every
+   reply comes from the expected ECU and names the requested signals, and log a mismatch as
+   an error. Slow down after timeouts and errors, up to a fixed maximum rate that is never
+   exceeded. Restore addressing on exit, as `capture` does.
+4. Storage in `evoke-obd-logger`, as described under "Log files" below.
+5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
    the development machine and copy the binary over, since compiling on a Pi 3B is slow.
-5. Automatic start and status light (below).
-6. First drives. Note each drive's date by hand until the clock module is fitted.
+6. Automatic start and status light (below).
+7. First drives. Note each drive's date by hand until the clock module is fitted.
 
 There are no laptop drives: a laptop is for development and, at most, short tests while
 parked.
@@ -382,30 +437,28 @@ are fuel trims, misfires per cylinder, and airflow and intake pressure at warm i
 coolant temperature and charging voltage. Fuel economy has to be estimated from airflow and
 mixture, because the engine ECU doesn't list the fuel rate PID (`5E`).
 
-The engine ECU's masks in `capture_engine_running.txt` list all of these mode 01 PIDs. The
-intervals are starting points:
+The logger records every live signal the engine ECU supports, about 40 on the first vehicle.
+Combined requests make this cheap. The intervals are starting points:
 
-| Interval | Signals |
-|---|---|
-| About 1 s | RPM `010C`, load `0104` |
-| About 2 s | Speed `010D` |
-| About 5 s | Fuel trims `0106` `0107`, intake pressure `010B`, airflow `0110`, measured mixture `0134`, commanded mixture `0144` |
-| About 10 s | Fuel system status `0103`, coolant `0105`, timing `010E`, throttle `0111`, fuel rail pressure `0123`, misfire counts `06A2` to `06A5` |
-| About 1 min | Intake air `010F`, module voltage `0142`, ambient air `0146`, code status `0101`, stored codes `03`, pending codes `07` |
-| Once per run | Run time `011F`, distance since codes cleared `0131`, barometric pressure `0133`, freeze-frame data (mode `02`) |
+| Interval | Signals | Requests per second |
+|---|---|---|
+| About 1 s | RPM `0C`, load `04`, speed `0D`, intake pressure `0B`, airflow `10`, throttle `11` | 1 |
+| About 5 s | Every other supported mode 01 signal, six per request | About 1.2 |
+| About 10 s | Misfire counts for each supported cylinder (`06A2` onward) | 0.4 |
+| About 1 min | Stored codes `03`, pending codes `07` | Under 0.1 |
+| Once per run | Support masks, freeze-frame data (mode `02`) | |
 
-Together these come to just under 5 requests per second. That rate is an estimate; if it
-proves too fast, lengthen the intervals or drop signals.
+That is under 3 requests per second. The maximum stays at 5, well below what the adapter and
+ECU can sustain (finding 24). Signals a vehicle doesn't support are skipped.
 
-- Distance since codes were cleared lets trends be plotted by distance as well as date. It
-  restarts whenever codes are cleared.
-- Fuel trims only mean much when the fuel system status shows closed loop, that is, when
-  the engine is correcting its mixture from the oxygen sensor.
+- A timeout on a combined request loses all its signals at once. That is an acceptable gap.
+- Distance since codes were cleared (`0131`) lets trends be plotted by distance as well as
+  date. It restarts whenever codes are cleared.
+- Fuel trims only mean much when the fuel system status (`0103`) shows closed loop, that
+  is, when the engine is correcting its mixture from the oxygen sensor.
 - Codes are checked every minute so that one appearing mid-drive isn't missed until the
   next drive.
 - Freeze-frame data is logged raw now, because the current engine's may be gone by phase 4.
-  Mode `02` hasn't been tried on this vehicle: read its support mask (`020000`) and the
-  triggering code (`020200`) first, then choose a fixed list of PIDs.
 
 ## 7. Phase 3: permanent install (optional)
 
@@ -430,9 +483,10 @@ Build the OBD layer against the real transcripts, in this order:
    responses (using headers to attribute them; order is not stable, finding 13). Include
    ISO-TP multi-frame reassembly keyed by CAN ID and cut to the first-frame length
    (finding 15); steps 4, 5 and 7 need it.
-2. Supported-PID discovery by chaining `0100`/`0120`/... bitmasks, per ECU (finding 14).
-3. Decoders for the logged signals (section 6). When several ECUs answer a PID,
-   prefer the engine ECU (finding 17).
+2. Supported-PID discovery: moved to phase 2a.
+3. Decoders for the logged signals (section 6), splitting combined replies by each PID's
+   length (finding 23). When several ECUs answer a PID, prefer the engine ECU (finding
+   17).
 4. Mode 03/07 DTC parsing into `P`/`C`/`B`/`U` codes, including the CAN count byte
    (finding 16), plus the count and MIL bit from `0101`. Three or more codes make a
    multi-frame reply. Report which ECUs answered so that a partial responder set is
@@ -485,6 +539,7 @@ power would widen the window after a drive. The server's design is open until on
 - Scenario sanity checks: compare the declared ignition state against the data and warn
   on a mismatch, noting that the declared value stays authoritative. Voltage is the most
   reliable signal so far; responder set may help per vehicle; RPM does not (finding 18).
+- Let someone choose what a capture collects, instead of everything the car supports.
 - Live data view, DTC clear (with an explicit confirmation, since it also resets readiness
   monitors), and manufacturer-specific STN features.
 - Support for adapters other than STN2232 and for non-CAN protocols (ISO 9141, KWP),
@@ -493,12 +548,14 @@ power would widen the window after a drive. The server's design is open until on
 ## 11. Open questions
 
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
-- What polling rate the adapter and engine ECU sustain without errors.
+- How combined requests and request times hold up on the Pi, while driving and on other
+  cars.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
   can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID
   masks alone, or only guessed.~~ Partly answered (finding 12): a targeted `7E0` query
   confirms the engine ECU. Other roles still rest on the standard address convention.
 - How consistently other cars order responders and which ECUs wake with the key off. On
-  this vehicle, order varies per request and only 7E9 wakes with the key off.
+  the first vehicle, order varies per request and only 7E9 wakes with the key off. On the
+  second, order also varies; it hasn't been recorded with the key off.
 - Whether `ATSH 7E0` / `ATCRA 7E8` behave the same on non-STN adapters.

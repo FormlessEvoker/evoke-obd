@@ -14,10 +14,13 @@ ELM327/STN adapter. Implemented so far:
   `Response` parser (`Ok`, `NoData`, `Unknown`, `Error`, `Text`). After a timeout it gets
   back in step with the adapter before sending anything else (section 6).
 - `capture`: labelled, read-only capture runs (section 4).
-- CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`.
+- `deidentify`: writes a copy of a transcript without the VIN, calibration IDs and other
+  identifying data (section 4).
+- CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`,
+  `deidentify`.
 - CI on pull requests and `main`: formatting, clippy, tests and a build for a 64-bit
   Raspberry Pi. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
-  fake one, or names the vehicle or date. It doesn't check calibration IDs.
+  fake one, names the vehicle or date, or has anything else `deidentify` would replace.
 
 Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handling).
 `tests/capture.rs` replays a de-identified real capture; `tests/replay.rs` still uses
@@ -267,6 +270,23 @@ capture carries on. The full-capture test will need new recordings.
 
 **Out of scope for phase 1:** online vehicle lookup, `capture.cfg`, VIN redaction or
 promotion into `tests/fixtures/`, and inferring the scenario from the data.
+
+### De-identifying a transcript
+
+**Status: implemented** (`src/deidentify.rs`). `evoke-obd deidentify <file> [-o <new file>]`
+writes a cleaned copy and never changes the original. Clean every recording this way before
+committing it.
+
+- The VIN and calibration IDs become fake values. Other vehicle information, replies to
+  manufacturer-specific requests and unfamiliar adapter text are overwritten with zeros.
+- Make, model, year, date and any comment the tool doesn't recognize are removed.
+- Lengths, layout and timings are kept, so the copy still replays.
+- **If part of a reply can't be read, nothing is written** and the line numbers are listed.
+  That includes incomplete replies, bus monitoring and non-CAN cars.
+- Without `-o`, the copy is named `deidentified.txt`, because `capture` puts the vehicle and
+  date in its file names.
+- Adaptive capture may request new kinds of vehicle information. They are zeroed until
+  someone decides that they are harmless.
 
 ## 5. Plan: long-term telemetry
 
@@ -533,9 +553,6 @@ power would widen the window after a drive. The server's design is open until on
 - `capture.cfg` (TOML): default make/model, default answer for the vehicle lookup.
 - Opt-in online vehicle lookup (e.g. NHTSA vPIC) from the VIN. Opt-in because it sends the
   VIN to a third party; if declined, fall through to the make/model/year prompts.
-- A `promote` step that copies a capture into `tests/fixtures/` with the VIN (and possibly
-  calibration IDs) replaced by fake values. Replay does not check response contents, so
-  redacted files still work.
 - Scenario sanity checks: compare the declared ignition state against the data and warn
   on a mismatch, noting that the declared value stays authoritative. Voltage is the most
   reliable signal so far; responder set may help per vehicle; RPM does not (finding 18).

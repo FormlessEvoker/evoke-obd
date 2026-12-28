@@ -19,12 +19,20 @@ pub struct Car {
     line: Vec<u8>,
     output: VecDeque<u8>,
     busy: bool,
+    /// A command whose reply arrives in parts: at once, after the timeout, and when
+    /// interrupted. The one with the `>` completes it.
+    pub delayed: Option<(&'static str, [&'static str; 3])>,
+    after_timeout: &'static str,
+    when_interrupted: &'static str,
     pub only_engine: bool,
     /// Answer combined requests that weren't recorded, using the recorded single replies.
     pub combines: bool,
     /// The engine ECU stops answering after this request.
     pub asleep_after: Option<&'static str>,
     asleep: bool,
+    /// The adapter restarts unnoticed after this command: echo on, headers and filter off.
+    pub restarts_after: Option<&'static str>,
+    restarted: bool,
 }
 
 #[allow(dead_code)]
@@ -47,10 +55,15 @@ impl Car {
             line: Vec::new(),
             output: VecDeque::new(),
             busy: false,
+            delayed: None,
+            after_timeout: "",
+            when_interrupted: ">",
             only_engine: false,
             combines: false,
             asleep_after: None,
             asleep: false,
+            restarts_after: None,
+            restarted: false,
         }
     }
 
@@ -105,6 +118,14 @@ impl Car {
             self.busy = true;
             return;
         }
+        if let Some((_, parts)) = self.delayed.take_if(|(c, _)| *c == command) {
+            let [at_once, after_timeout, when_interrupted] = parts;
+            self.output.extend(at_once.bytes());
+            self.after_timeout = after_timeout;
+            self.when_interrupted = when_interrupted;
+            self.busy = true;
+            return;
+        }
         let recorded = self.replies.get(command).cloned();
         let reply = recorded.or_else(|| self.combined(command));
         let mut reply = reply.unwrap_or_else(|| "NO DATA\r\r".into());
@@ -119,6 +140,13 @@ impl Car {
             reply = "NO DATA\r\r".into();
         }
         self.asleep |= self.asleep_after == Some(command);
+        if self.restarted {
+            reply = format!("{command}\r{}", reply.replace("7E8 ", ""));
+        }
+        if self.restarts_after == Some(command) {
+            self.restarted = true;
+            self.only_engine = false;
+        }
         self.output.extend(reply.bytes());
         self.output.push_back(b'>');
     }
@@ -128,7 +156,8 @@ impl Transport for Car {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         for &b in data {
             if std::mem::take(&mut self.busy) {
-                self.output.push_back(b'>'); // interrupted
+                let text = std::mem::replace(&mut self.when_interrupted, ">");
+                self.output.extend(text.bytes());
             } else if b != b'\r' {
                 self.line.push(b);
             } else {
@@ -154,5 +183,10 @@ impl Transport for Car {
     fn clear_input(&mut self) -> io::Result<()> {
         self.output.clear();
         Ok(())
+    }
+    fn timed_out(&mut self) {
+        let text = std::mem::take(&mut self.after_timeout);
+        self.output.extend(text.bytes());
+        self.busy &= !text.contains('>');
     }
 }

@@ -443,8 +443,9 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    - The configured rate is never exceeded, and can't be set above 5 per second. If the
      schedule needs more than 80% of it, all intervals are stretched by the same factor. The
      pause doubles with each failure, up to 5 s, and halves with each good reply.
-   - After 10 failures in a row, or a voltage reset of the adapter, the session ends with an
-     error. The logger should then start a new one, which sets up the adapter again.
+   - After 10 failures in a row, or a voltage reset of the adapter (also one reported late,
+     or noticed because echo is on again), the session ends with an error. The logger should
+     then start a new one, which sets up the adapter again.
    - A signal that is listed but couldn't be read at the start is requested alone, with the
      codes, for the rest of the session.
    - The odometer is read only once, at the start.

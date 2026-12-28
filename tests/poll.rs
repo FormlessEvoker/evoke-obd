@@ -2,11 +2,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use evoke_obd::adapter::{CommandError, Elm};
 use evoke_obd::poll::{Clock, Event, PollConfig, PollError, Poller, Problem};
 use evoke_obd::support::Service;
+use evoke_obd::transport::Transport;
 
 mod common;
 use common::Car;
@@ -324,6 +327,118 @@ fn an_adapter_restart_ends_the_session() {
     assert!(matches!(log.result, Err(PollError::Lost(_))));
     let (_, last) = log.requests().pop().unwrap();
     assert_eq!(last, "06A2");
+}
+
+#[test]
+fn nothing_is_asked_after_a_restart_reported_late() {
+    for parts in [
+        ["LV RESET\r", "", ">"],
+        ["", "LV RESET\r\r>", ""],
+        ["LV RE", "SET\r\r>", ""],
+        ["", "", "LV RESET\r\r>"],
+        ["LV RE", "", "SET\r\r>"],
+    ] {
+        let mut car = first_car();
+        car.delayed = Some(("06A2", parts));
+        let log = poll(car, &PollConfig::default(), 60);
+        assert!(matches!(log.result, Err(PollError::Lost(_))), "{parts:?}");
+        let at = log.sent.iter().position(|c| c == "06A2").unwrap();
+        let after = &log.sent[at + 1..];
+        assert!(after.iter().all(|c| c.starts_with("AT")), "{after:?}");
+        let late = |(_, e): &(_, Event)| matches!(e, Event::Late(_));
+        assert_eq!(
+            log.events.iter().any(late),
+            !parts[1].is_empty(),
+            "{parts:?}"
+        );
+        log.assert_addressing_restored();
+    }
+}
+
+#[test]
+fn an_unnoticed_restart_ends_the_session_after_one_request() {
+    let mut idle = first_car();
+    idle.restarts_after = Some("06A2");
+    // Restarted before `06A2`, which then times out after its echo.
+    let mut times_out = first_car();
+    times_out.delayed = Some(("06A2", ["06A2\rSEARCHING...", "", ">"]));
+    for (car, expected) in [(idle, 1), (times_out, 0)] {
+        let log = poll(car, &PollConfig::default(), 60);
+        assert!(matches!(log.result, Err(PollError::Lost(_))));
+        let at = log.sent.iter().position(|c| c == "06A2").unwrap();
+        let after = log.sent[at + 1..].iter().filter(|c| !c.starts_with("AT"));
+        assert_eq!(after.count(), expected, "{:?}", &log.sent[at..]);
+        log.assert_addressing_restored();
+    }
+}
+
+/// Real time, except that waiting for the next request takes none.
+#[derive(Clone, Default)]
+struct SkippingClock(Rc<Cell<Duration>>);
+
+impl Clock for SkippingClock {
+    fn now(&self) -> Instant {
+        Instant::now() + self.0.get()
+    }
+    fn sleep(&self, duration: Duration) {
+        self.0.set(self.0.get() + duration);
+    }
+}
+
+/// Every other time, clearing the input takes a while.
+struct SlowToClear {
+    car: Car,
+    clock: SkippingClock,
+    clears: usize,
+    /// When each request to the car was written.
+    written: Vec<(Instant, String)>,
+}
+
+const SLOW_CLEAR: Duration = Duration::from_millis(40);
+
+impl Transport for SlowToClear {
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.starts_with(b"0") {
+            let command = String::from_utf8_lossy(data).trim().to_string();
+            self.written.push((self.clock.now(), command));
+        }
+        self.car.write_all(data)
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.car.read(buf)
+    }
+    fn clear_input(&mut self) -> io::Result<()> {
+        self.clears += 1;
+        // Includes the first request, the eighth command. The second request is the eleventh.
+        if self.clears.is_multiple_of(2) {
+            std::thread::sleep(SLOW_CLEAR);
+        }
+        self.car.clear_input()
+    }
+}
+
+#[test]
+fn the_rate_holds_where_requests_are_written() {
+    let clock = SkippingClock::default();
+    let mut elm = Elm::new(SlowToClear {
+        car: first_car(),
+        clock: clock.clone(),
+        clears: 0,
+        written: Vec::new(),
+    });
+    let mut poller =
+        Poller::start_with_clock(&mut elm, &PollConfig::default(), |_| {}, clock).unwrap();
+    for _ in 0..10 {
+        poller.step().unwrap();
+    }
+    poller.finish().unwrap();
+    let written = elm.into_transport().written;
+    assert!(written.len() > 50);
+    for pair in written.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        // Some tolerance, because the test's timestamps are taken slightly later.
+        assert!(gap + SLOW_CLEAR / 2 >= MAX_RATE, "{gap:?} between {pair:?}");
+    }
 }
 
 #[test]

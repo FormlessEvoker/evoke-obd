@@ -267,13 +267,16 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
 
     fn connect(&mut self) -> Result<(), PollError> {
         self.elm.init()?;
+        // One from before the session doesn't matter: everything is set up again.
+        self.elm.take_low_voltage_reset();
         self.elm.expect_ok("ATH1")?;
         self.elm.expect_ok("ATSP0")?;
         // Sent to all ECUs: the adapter uses it to find the protocol.
         let first = ReadRequest::item(Service::LiveData, 0x00);
-        let sent = self.clock.now();
-        let reply = self.elm.command(first.as_str())?;
-        self.pacer.answered(sent);
+        let (called, now) = (Instant::now(), self.clock.now());
+        let reply = self.elm.exchange(first.as_str())?;
+        self.pacer.answered(now + (reply.timing.sent - called));
+        let reply = Response::parse(first.as_str(), &reply.text);
         let engine_answered = matches!(&reply, Response::Text(lines)
             if lines.iter().any(|l| l.split_whitespace().next() == Some(ENGINE)));
         if !engine_answered {
@@ -425,12 +428,29 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
             (self.on_event)(Event::Late(late));
         }
         recovered?;
+        // The adapter restarted, during this or the previous request. Its settings are gone,
+        // so requests would go to all ECUs.
+        if self.elm.take_low_voltage_reset() {
+            self.failures = MAX_FAILURES;
+        }
+        self.check_alive()?;
 
         self.sleep_until(self.pacer.not_before);
-        let sent = self.clock.now();
-        let sent_real = Instant::now();
-        let (event, outcome) = match self.elm.exchange(request.as_str()) {
+        // The command is written a little later than this. The delay is measured in real
+        // time and added to `now`, which may be simulated.
+        let (called, now) = (Instant::now(), self.clock.now());
+        let mut sent = now;
+        let result = self.elm.exchange(request.as_str());
+        let raw = match &result {
+            Ok(reply) => &reply.text,
+            Err(CommandError::Timeout { partial, .. }) => partial,
+            Err(_) => "",
+        };
+        // The setup turned echo off, so the adapter has restarted since.
+        let echoed = raw.trim_start().starts_with(request.as_str());
+        let (event, outcome) = match result {
             Ok(reply) => {
+                sent = now + (reply.timing.sent - called);
                 let request = request.clone();
                 let response = Response::parse(request.as_str(), &reply.text);
                 match read(&request, &response, &self.lengths) {
@@ -455,7 +475,7 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
             Err(CommandError::Timeout { partial, .. }) => {
                 let event = Event::Timeout {
                     request: request.clone(),
-                    sent: sent_real,
+                    sent: called,
                     partial,
                 };
                 (event, Outcome::Failed)
@@ -469,12 +489,7 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
             self.failures += 1;
             self.pacer.failed(self.clock.now());
         }
-        // The adapter restarted, so its settings are gone.
-        if let Event::Rejected {
-            problem: Problem::Adapter(AdapterError::LowVoltageReset),
-            ..
-        } = event
-        {
+        if echoed {
             self.failures = MAX_FAILURES;
         }
         (self.on_event)(event);
@@ -570,6 +585,9 @@ fn read(
 }
 
 /// Put together the one message (ISO-TP) in `lines`, all of which must be the engine ECU's.
+///
+/// A CAN frame has 8 bytes, the first of which is the length or number. Only the last
+/// frame may be shorter, or padded.
 fn reassemble(lines: &[String]) -> Result<Vec<u8>, Problem> {
     let mut frames = Vec::new();
     for line in lines {
@@ -583,7 +601,7 @@ fn reassemble(lines: &[String]) -> Result<Vec<u8>, Problem> {
     let (first, rest) = frames.split_first().ok_or(Problem::Damaged)?;
     match first.as_slice() {
         // Unused bytes may follow.
-        [length @ 1..=7, data @ ..] if rest.is_empty() => {
+        [length @ 1..=7, data @ ..] if rest.is_empty() && data.len() <= 7 => {
             let data = data.get(..usize::from(*length)).ok_or(Problem::Damaged)?;
             Ok(data.to_vec())
         }
@@ -596,7 +614,10 @@ fn reassemble(lines: &[String]) -> Result<Vec<u8>, Problem> {
             for (i, frame) in rest.iter().enumerate() {
                 match frame.split_first() {
                     // Numbered from 1, starting over after 15.
-                    Some((&n, data)) if usize::from(n) == 0x20 + (i + 1) % 16 => {
+                    Some((&n, data))
+                        if usize::from(n) == 0x20 + (i + 1) % 16
+                            && (data.len() == 7 || data.len() < 7 && i + 1 == rest.len()) =>
+                    {
                         payload.extend(data)
                     }
                     _ => return Err(Problem::Damaged),
@@ -624,18 +645,16 @@ fn answers(request: &[u8], payload: &[u8], lengths: &BTreeMap<u8, usize>) -> boo
     }
     match (mode, items) {
         (0x01, &[pid]) => match data.split_first() {
-            Some((&p, value)) if p == pid => {
-                let expected = if pid % 0x20 == 0 {
-                    Some(4) // a mask
-                } else {
-                    lengths.get(&pid).copied()
-                };
-                expected.map_or(!value.is_empty(), |n| value.len() == n)
-            }
-            _ => false,
+            Some((&p, value)) => p == pid && is_value(pid, value, lengths),
+            None => false,
         },
         (0x01, pids) => holds_signals(pids, data, lengths),
-        (0x02, &[pid, frame]) => data.len() > 2 && data.starts_with(&[pid, frame]),
+        // The same signals as live data, except for the code that stored the frame.
+        (0x02, &[pid, frame]) => match data.strip_prefix(&[pid, frame]) {
+            Some(value) if pid == FREEZE_FRAME_CODE => value.len() == 2,
+            Some(value) => is_value(pid, value, lengths),
+            None => false,
+        },
         // The number of codes, then two bytes each.
         (0x03 | 0x07, []) => data
             .split_first()
@@ -649,6 +668,16 @@ fn answers(request: &[u8], payload: &[u8], lengths: &BTreeMap<u8, usize>) -> boo
         }
         _ => false,
     }
+}
+
+/// Whether `value` is as long as a mask or, if its length is known, the signal `pid`.
+fn is_value(pid: u8, value: &[u8], lengths: &BTreeMap<u8, usize>) -> bool {
+    let expected = if pid.is_multiple_of(0x20) {
+        Some(4)
+    } else {
+        lengths.get(&pid).copied()
+    };
+    expected.map_or(!value.is_empty(), |n| value.len() == n)
 }
 
 /// Whether `data` is each of `pids` once, followed by its value, and nothing else.
@@ -721,7 +750,7 @@ mod tests {
     fn checks_every_kind_of_request() {
         let live = |pid| ReadRequest::item(Service::LiveData, pid);
         let misfires = ReadRequest::item(Service::Monitors, 0xA5);
-        let frame = ReadRequest::item(Service::FreezeFrame, 0x0C);
+        let frame = |pid| ReadRequest::item(Service::FreezeFrame, pid);
         for (request, good, bad) in [
             (live(0x0C), "7E8 04 41 0C 13 51", "7E8 03 41 0C 13"),
             (live(0x05), "7E8 03 41 05 47", "7E8 03 41 0D 47"),
@@ -730,7 +759,24 @@ mod tests {
                 "7E8 06 41 20 A0 07 F0 11",
                 "7E8 05 41 20 A0 07 F0",
             ),
-            (frame, "7E8 05 42 0C 00 0C 85", "7E8 05 42 0C 01 0C 85"),
+            (
+                frame(0x0C),
+                "7E8 05 42 0C 00 0C 85",
+                "7E8 05 42 0C 01 0C 85",
+            ),
+            (frame(0x0C), "7E8 05 42 0C 00 0C 85", "7E8 04 42 0C 00 0C"),
+            // Its length isn't known.
+            (frame(0x05), "7E8 04 42 05 00 47", "7E8 03 42 05 00"),
+            (
+                frame(FREEZE_FRAME_CODE),
+                "7E8 05 42 02 00 00 00",
+                "7E8 04 42 02 00 00",
+            ),
+            (
+                frame(0x00),
+                "7E8 07 42 00 00 7F 9F 88 82",
+                "7E8 06 42 00 00 7F 9F 88",
+            ),
             (
                 ReadRequest::stored_codes(),
                 "7E8 04 43 01 03 04",
@@ -746,6 +792,28 @@ mod tests {
             assert!(check(&request, good).is_ok(), "{good}");
             assert_eq!(check(&request, bad), Err(Problem::Mismatch), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_the_last_frame_may_be_short() {
+        let codes = ReadRequest::stored_codes();
+        let first = "7E8 10 10 43 07 01 01 01 02";
+        let full = "7E8 21 01 03 01 04 01 05 01";
+        for last in ["7E8 22 06 01 07", "7E8 22 06 01 07 00 00 00 00"] {
+            assert!(check(&codes, &format!("{first}\r{full}\r{last}\r\r")).is_ok());
+        }
+        for rest in [
+            // The first is a byte short, which the padding of the second would make up for.
+            "7E8 21 01 03 01 04 01 05\r7E8 22 06 01 07 00 00 00 00",
+            "7E8 21 01 03 01 04 01 05 01 00\r7E8 22 06 01 07 00 00 00 00",
+            "7E8 21 01 03 01 04 01 05 01\r7E8 22 06 01 07 00 00 00 00 00",
+            "7E8 21 01 03 01 04 01 05 01\r7E8 22 06 01",
+        ] {
+            let reply = format!("{first}\r{rest}\r\r");
+            assert_eq!(check(&codes, &reply), Err(Problem::Damaged), "{rest}");
+        }
+        let too_long = "7E8 02 43 00 00 00 00 00 00 00";
+        assert_eq!(check(&codes, too_long), Err(Problem::Damaged));
     }
 
     #[test]

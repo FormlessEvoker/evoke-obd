@@ -98,8 +98,11 @@ pub struct Elm<T: Transport> {
     recorder: Option<Recorder>,
     /// Bytes received after the last prompt that was consumed.
     rx: Vec<u8>,
-    /// We gave up partway through a reply, so the text up to the next prompt is its end.
-    mid_reply: bool,
+    /// What had arrived of a reply when we gave up on it. Until the next prompt, any
+    /// further text is the rest of that reply.
+    unfinished: String,
+    /// See [`Elm::take_low_voltage_reset`].
+    low_voltage_reset: bool,
     /// Commands sent whose replies haven't been accounted for. Empty when in step.
     unanswered: Vec<sync::Unanswered>,
     late_reply: Option<LateReply>,
@@ -112,7 +115,8 @@ impl<T: Transport> Elm<T> {
             timeout: DEFAULT_TIMEOUT,
             recorder: None,
             rx: Vec::new(),
-            mid_reply: false,
+            unfinished: String::new(),
+            low_voltage_reset: false,
             unanswered: Vec::new(),
             late_reply: None,
         }
@@ -160,7 +164,7 @@ impl<T: Transport> Elm<T> {
         self.recover()?;
         self.transport.clear_input()?;
         self.rx.clear();
-        self.mid_reply = false;
+        self.unfinished.clear();
 
         let sent = self.write_command(command)?;
         match self.read_reply(sent + self.timeout)? {
@@ -231,11 +235,14 @@ impl<T: Transport> Elm<T> {
                 }
                 let text = String::from_utf8_lossy(&self.rx[..prompt]).into_owned();
                 self.rx.drain(..=prompt);
+                let start = std::mem::take(&mut self.unfinished);
+                let continued = !start.is_empty();
+                self.note_reset(&(start + &text));
                 return Ok(Received::Prompt {
                     text,
                     first_data,
                     at: now,
-                    continued: std::mem::take(&mut self.mid_reply),
+                    continued,
                 });
             }
             if !self.rx.is_empty() {
@@ -243,8 +250,10 @@ impl<T: Transport> Elm<T> {
             }
             if now >= deadline {
                 let partial = String::from_utf8_lossy(&self.rx).into_owned();
-                self.mid_reply |= !self.rx.is_empty();
                 self.rx.clear();
+                let so_far = std::mem::take(&mut self.unfinished) + &partial;
+                self.note_reset(&so_far);
+                self.unfinished = so_far;
                 return Ok(Received::Partial(partial));
             }
             let n = self.transport.read(&mut chunk)?;
@@ -253,6 +262,17 @@ impl<T: Transport> Elm<T> {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    fn note_reset(&mut self, text: &str) {
+        self.low_voltage_reset |= text.contains("LV RESET");
+    }
+
+    /// Whether the adapter has reported a low-voltage reset since the last call, in any
+    /// text read from it: a reply, part of one, or text discarded while getting back in
+    /// step. Everything set up on the adapter is lost then.
+    pub(crate) fn take_low_voltage_reset(&mut self) -> bool {
+        std::mem::take(&mut self.low_voltage_reset)
     }
 
     fn record(&mut self, command: &str, response: &str, timed_out: bool) -> io::Result<()> {

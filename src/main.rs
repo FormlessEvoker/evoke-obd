@@ -297,6 +297,12 @@ fn capture(conn: &Connection, args: &CaptureArgs) -> Result<()> {
                 ids => ids.join(", "),
             };
             eprintln!("responders: {responders} (answered 0100)");
+            if summary.no_ecu {
+                eprintln!(
+                    "note: no ECU answered, so the capture ended early. That is normal on some \
+                     cars with the key off; otherwise check the ignition and the plug"
+                );
+            }
             let count = |service| summary.support.ids(service).len();
             eprintln!(
                 "supported:  {} live signals, {} freeze-frame signals, {} monitors, \

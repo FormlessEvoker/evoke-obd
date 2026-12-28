@@ -171,6 +171,11 @@ fn zeroes_vehicle_information_it_does_not_know() {
             "7E8 05 62 F1 90 31 5A AA AA ",
             "7E8 05 62 F1 90 00 00 00 00 ",
         ),
+        (
+            "STPX D:22F190, H:0315A5A0",
+            "62 F1 90 31 5A 5A ",
+            "62 F1 90 00 00 00 ",
+        ),
         ("STSN", "110012345678", "000000000000"),
         ("AT@2", "MY CAR", "00 000"),
         (
@@ -193,6 +198,7 @@ fn keeps_harmless_replies() {
     for (command, reply) in [
         ("0900", "7E8 06 49 00 55 40 00 00 "),
         ("0901", "49 01 05 "),
+        ("0908", "49 08 01 00 02 "),
         ("0101", "7E8 06 41 01 81 07 E5 00 00 "),
         ("010C0D", "SEARCHING...41 0C 0E 04 0D 00 "),
         ("03", "7E8 04 43 01 03 04 \\r7E9 02 43 00 "),
@@ -246,6 +252,13 @@ fn refuses_what_it_cannot_read() {
         ("0902", "SEARCHING MY CAR".into()),
         ("0902", "7F 09 31 31 5A 5A 5A 5A ".into()),
         ("0902", "7F 01 31 ".into()),
+        ("0908", "49 08 ".into()),
+        ("0908", "49 08 02 00 01 00 ".into()),
+        (
+            "0908",
+            numbered(&[&[0x49, 0x08, 0x08], VIN.as_bytes()].concat()).join("\\r"),
+        ),
+        ("AT@2", "Café".into()),
         ("0800", "48 6B 10 48 00 00 00 00 00 9A ".into()),
     ] {
         assert_eq!(

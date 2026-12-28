@@ -648,6 +648,10 @@ impl Cleaner {
             {
                 continue;
             }
+            // A zero takes fewer bytes than such a letter, so the length would change.
+            if line.chars().any(|c| c.is_alphanumeric() && !c.is_ascii()) {
+                return Err("adapter reply has unexpected characters");
+            }
             for c in &mut reply[start..end] {
                 if c.is_alphanumeric() && *c != '0' {
                     *c = '0';
@@ -669,7 +673,10 @@ impl Cleaner {
         let Message { data, padding } = message;
         let values: Vec<u8> = data.iter().map(|b| b.value).collect();
         let sent = match command.split_once("D:") {
-            Some((_, data)) if command.starts_with("STPX") => data,
+            // Only that option: digits of a later one aren't part of the request.
+            Some((_, rest)) if command.starts_with("STPX") => {
+                rest.split_once(',').map_or(rest, |(data, _)| data)
+            }
             _ => command,
         };
         let request: Vec<u8> = (0..sent.len() / 2)
@@ -696,8 +703,14 @@ impl Cleaner {
                 if !masks.is_empty()
                     && masks.len() % 5 == 0
                     && masks.chunks(5).all(|m| m[0] % 0x20 == 0) => {}
-            // How many messages the next item takes, and in-use performance counters.
-            [0x49, 0x01 | 0x03 | 0x05 | 0x07 | 0x09, _] | [0x49, 0x08 | 0x0B, ..] => {}
+            // How many messages the next item takes.
+            [0x49, 0x01 | 0x03 | 0x05 | 0x07 | 0x09, _] => {}
+            // In-use performance counters: how many, then two bytes each.
+            [0x49, 0x08 | 0x0B, count, counters @ ..]
+                if counters.len() == 2 * usize::from(*count) => {}
+            [0x49, 0x08 | 0x0B, ..] => {
+                return Err("performance counters aren't laid out as expected");
+            }
             [0x49, 0x02, rest @ ..] => {
                 if rest.len() != 18 || rest[0] != 1 {
                     return Err("VIN reply isn't laid out as expected");

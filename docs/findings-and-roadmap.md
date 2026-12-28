@@ -377,6 +377,11 @@ checked.
 
 ### Proposed signals
 
+**Priority: engine health first, fuel economy second.** For health, the most useful trends
+are fuel trims, misfires per cylinder, and airflow and intake pressure at warm idle, then
+coolant temperature and charging voltage. Fuel economy has to be estimated from airflow and
+mixture, because the engine ECU doesn't list the fuel rate PID (`5E`).
+
 The engine ECU's masks in `capture_engine_running.txt` list all of these mode 01 PIDs. The
 intervals are starting points:
 
@@ -387,11 +392,13 @@ intervals are starting points:
 | About 5 s | Fuel trims `0106` `0107`, intake pressure `010B`, airflow `0110`, measured mixture `0134`, commanded mixture `0144` |
 | About 10 s | Fuel system status `0103`, coolant `0105`, timing `010E`, throttle `0111`, fuel rail pressure `0123`, misfire counts `06A2` to `06A5` |
 | About 1 min | Intake air `010F`, module voltage `0142`, ambient air `0146`, code status `0101`, stored codes `03`, pending codes `07` |
-| Once per run | Run time `011F`, barometric pressure `0133`, freeze-frame data (mode `02`) |
+| Once per run | Run time `011F`, distance since codes cleared `0131`, barometric pressure `0133`, freeze-frame data (mode `02`) |
 
 Together these come to just under 5 requests per second. That rate is an estimate; if it
 proves too fast, lengthen the intervals or drop signals.
 
+- Distance since codes were cleared lets trends be plotted by distance as well as date. It
+  restarts whenever codes are cleared.
 - Fuel trims only mean much when the fuel system status shows closed loop, that is, when
   the engine is correcting its mixture from the oxygen sensor.
 - Codes are checked every minute so that one appearing mid-drive isn't missed until the
@@ -445,6 +452,11 @@ Then import the log files into SQLite, decode them and look for trends, on a lap
 first. Decoded values are derived from the raw replies and can always be rebuilt.
 
 - Compare like with like: fuel trims at warm idle, time to warm up, voltage while running.
+  This matters more than drive summaries, because it removes most of the effect of how the
+  car was driven. Allow for air temperature. Warm-up data will be patchy, since most cold
+  starts are missed.
+- Data from the current engine includes its misfire, which can skew other readings such as
+  fuel trims. The baseline for a healthy engine is the replacement's first few weeks.
 - Record maintenance as dated events. In particular, treat the engine replacement as a
   break, so that trends don't run straight across it.
 
@@ -480,8 +492,6 @@ power would widen the window after a drive. The server's design is open until on
 
 ## 11. Open questions
 
-- Which trends matter most: fuel trims, warm-up time, misfires by driving condition,
-  charging voltage or fuel economy. The answer should drive the signal list.
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
 - What polling rate the adapter and engine ECU sustain without errors.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires

@@ -13,7 +13,8 @@ ELM327/STN adapter. Implemented so far:
 - `adapter`: `Elm<T>` with `exchange` (reply and timing), `send_raw`, `command`, `init`, `identify`, `voltage`, `protocol`;
   `Response` parser (`Ok`, `NoData`, `Unknown`, `Error`, `Text`). After a timeout it gets
   back in step with the adapter before sending anything else (section 6).
-- `capture`: labelled, read-only capture runs (section 4).
+- `support`: finds out which data each ECU offers, and builds requests that can only read.
+- `capture`: labelled, read-only capture runs of everything a car offers (section 4).
 - `deidentify`: writes a copy of a transcript without the VIN, calibration IDs and other
   identifying data (section 4).
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`,
@@ -23,7 +24,8 @@ ELM327/STN adapter. Implemented so far:
   fake one, names the vehicle or date, or has anything else `deidentify` would replace.
 
 Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handling).
-`tests/capture.rs` replays a de-identified real capture; `tests/replay.rs` still uses
+`tests/capture.rs` runs captures against a simulated car that answers from the fixtures;
+`tests/replay.rs` still uses
 the synthetic `synthetic_elm327_info.txt`.
 
 **Direction (revised 2026-12-27).** The long-term goal is to log OBD data over months, to
@@ -199,7 +201,7 @@ cylinders (`tests/fixtures/capture_second_vehicle_running.txt`, de-identified).
     codes, and no misfires on cylinders 1 to 4.
 28. **What is supported differs per vehicle, and the masks say how.** `06A0` returned `FE`
     on the second vehicle: MIDs `A1` to `A7`, general misfire data and cylinders 1 to 6.
-    `capture` stops at `A5`, so cylinders 5 and 6 weren't read. Its engine ECU doesn't
+    `capture` stopped at `A5` then, so cylinders 5 and 6 weren't read. Its engine ECU doesn't
     list intake pressure (`0B`) either.
 29. **A calibration ID reply can hold several IDs.** The second vehicle's engine ECU sent
     two (`49 04 02`, then 16 bytes each) in six frames, interleaved with 7E9's reply.
@@ -209,8 +211,8 @@ cylinders (`tests/fixtures/capture_second_vehicle_running.txt`, de-identified).
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
-noted inline below. Run against two real vehicles (section 3); tested against
-the de-identified `tests/fixtures/capture_engine_running.txt`.
+noted inline below. Formats 1 to 4 ran on real vehicles (section 3). Format 5, which adapts
+to the vehicle, is so far only tested against a simulated car.
 
 Goal: make recording a useful, labelled fixture one command.
 
@@ -234,18 +236,25 @@ The prompt tells the person to put the car in that state and press Enter.
 - A header of `#` comments records make, model, year, ignition state (as declared),
   date, tool version and adapter ID. The transcript parser already ignores comments.
 
-**Command sequence** (fixed allowlist; never includes mode `04`):
+**Command sequence** (since format 5; never includes mode `04`):
 
 1. Setup and identity: `init()`, `ATI`, `STI`, `ATRV`, then `ATH1`, `ATSP0`, `0100`, `ATDP`.
-2. Functional queries with headers on: `0120`, `0140`, `0160`, `0101`, `03`, `07`, `0902`,
-   `0904`, `010C`, `010D`, `0105`.
-3. **Mode 06 (on-board monitor results):** the support masks `0600` to `06E0`, then `06A1`
-   to `06A5` for misfire data (general, cylinders 1 to 4). Added in capture format 3; the
-   five development captures that already have it are labelled format 2.
-4. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then
-   `ATAR` to clear the receive filter and `ATSH 7DF` to restore functional addressing
-   (adapter state persists across sessions, see finding 5). This shows whether the
-   engine ECU can be queried alone, which sidesteps interleaving entirely.
+2. The support masks of modes 01, 02, 06 and 09, following each chain (finding 28).
+3. Trouble codes: `03`, `07` and `0A` (permanent codes).
+4. Everything any ECU lists, one request each: live data, freeze-frame data, monitor
+   results including every cylinder, and vehicle information. A few basics, such as RPM,
+   coolant temperature and the VIN, are requested even if they aren't listed.
+5. **Targeted ECU section:** `ATSH 7E0`, `ATCRA 7E8`, then `0902`, `0101`, `03`, then the
+   engine ECU's live data again with six signals per request, to show whether the car
+   supports that. Then `ATAR` to clear the receive filter and `ATSH 7DF` to restore
+   functional addressing (adapter state persists across sessions, see finding 5).
+
+A mask without a usable answer is requested once more. If that fails too, the summary says
+so, and the capture carries on with the next range. Requests to the car are built by a type
+that can only express reads (`ReadRequest`), so mode `04` can't be sent.
+
+Formats 1 to 4 used a fixed list, so those recordings can't be replayed through `capture`
+any more. They still work with `raw --replay` and as test data.
 
 A command that times out is recorded as a `!` line holding the partial response
 (capture format 2; format 1 only wrote a `# timeout:` comment, so its timeouts can't be
@@ -261,12 +270,6 @@ Ctrl-C is not handled: an interrupted run leaves its `.tmp-*` file, and the next
 
 The capture does its own `ATH1` step after `init()`, so the existing `init()` and its
 tests are unchanged.
-
-**Planned: adapt to the vehicle.** The fixed list misses data on other cars (finding 28).
-`capture` should read the support masks and then request everything they list: live signals,
-freeze-frame data, monitor results including every cylinder, and vehicle information. This
-uses the support check from phase 2a. A mask that is missing or times out is noted, and the
-capture carries on. The full-capture test will need new recordings.
 
 **Out of scope for phase 1:** online vehicle lookup, `capture.cfg`, VIN redaction or
 promotion into `tests/fixtures/`, and inferring the scenario from the data.
@@ -286,8 +289,10 @@ committing it.
   monitoring and non-CAN cars.
 - Without `-o`, the copy is named `deidentified.txt`, because `capture` puts the vehicle and
   date in its file names.
-- Adaptive capture may request new kinds of vehicle information. They are zeroed until
-  someone decides that they are harmless.
+- `capture` requests every kind of vehicle information. Kinds the tool doesn't know are
+  zeroed until someone decides that they are harmless.
+- The odometer (`01A6`) is zeroed, since a reading is close to unique. `capture` never
+  combines it with other signals, so that it can be found.
 
 ## 5. Plan: long-term telemetry
 
@@ -370,10 +375,11 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    silently, since that would lose the headers and filters.
    **Rule: a gap is better than a doubtful reading.** A late reply is kept as evidence, with
    its latency, but is never a reading.
-2. Support check, in the library: read the masks per ECU for modes 01, 02, 06 and 09,
-   following the chain (findings 14, 20 and 28). `capture` and the logger both use it.
-   Requests built from the masks must be of a type that can only express reads, so that mode
-   `04` can't be produced, with a test to prove it.
+2. Support check, in the library. **Implemented** (`src/support.rs`): read the masks per
+   ECU for modes 01, 02, 06 and 09, following the chain (findings 14, 20 and 28). `capture`
+   uses it, and the logger will.
+   Requests built from the masks are of a type that can only express reads, so mode `04`
+   can't be produced.
 3. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
    with a schedule per group of signals. Ask for up to six signals per request (finding 23),
    and fall back to single requests on a car that doesn't support that. Check that every

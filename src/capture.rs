@@ -1,7 +1,8 @@
 //! Recording labelled transcripts from a real vehicle (`evoke-obd capture`).
 //!
-//! The command list is a fixed allowlist ([`PLAN`]): a capture only reads. It never
-//! sends mode `04` (clear DTCs), which also resets readiness monitors.
+//! A capture asks the car what it supports and then requests all of it. It only reads:
+//! every request to the car is a [`ReadRequest`], which can't express mode `04` (clear
+//! DTCs, which also resets readiness monitors).
 
 use std::fmt;
 use std::fs::{self, File};
@@ -12,6 +13,7 @@ use std::str::FromStr;
 use jiff::ZonedDateTime;
 
 use crate::adapter::{AdapterInfo, CommandError, Elm, INIT_SETTINGS, Response};
+use crate::support::{MAX_COMBINED, ReadRequest, Service, Support};
 use crate::transport::Transport;
 
 /// Bumped when the header fields, the command plan or the transcript lines change shape.
@@ -21,7 +23,8 @@ use crate::transport::Transport;
 /// already contain them.
 /// 4: late replies are recorded as `~` lines, commands sent to recover from a timeout
 /// appear in the transcript, and each reply has a comment with its timing.
-pub const FORMAT_VERSION: u32 = 4;
+/// 5: the requests depend on what the car supports, instead of being a fixed list.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// Ignition state, as declared by the person running the capture (never inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,54 +256,42 @@ fn reserve_and_rename(from: &Path, to: &Path) -> io::Result<()> {
     renamed
 }
 
-/// One titled group of commands in a capture.
-#[derive(Debug)]
-pub struct Section {
-    pub title: &'static str,
-    pub commands: &'static [&'static str],
-    /// Sent after `commands` to undo adapter state they set. If the section fails
-    /// partway, these are still attempted (best effort) before the error is returned,
-    /// so the state doesn't leak into a later session that skips `ATZ`.
-    pub restore: &'static [&'static str],
-}
-
-/// The fixed command sequence a capture sends after `init()`.
-pub const PLAN: &[Section] = &[
-    Section {
-        title: "identity",
-        commands: &["ATI", "STI", "ATRV"],
-        restore: &[],
-    },
-    Section {
-        title: "protocol, headers on",
-        commands: &["ATH1", "ATSP0", "0100", "ATDP"],
-        restore: &[],
-    },
-    Section {
-        title: "functional queries (all ECUs)",
-        commands: &[
-            "0120", "0140", "0160", "0101", "03", "07", "0902", "0904", "010C", "010D", "0105",
-        ],
-        restore: &[],
-    },
-    Section {
-        title: "on-board monitor results (mode 06)",
-        // Support bitmaps for every MID range (a fixed plan can't follow them), then
-        // misfire general data (A1) and cylinders 1-4 (A2-A5). Unsupported MIDs answer
-        // NO DATA.
-        commands: &[
-            "0600", "0620", "0640", "0660", "0680", "06A0", "06C0", "06E0", "06A1", "06A2", "06A3",
-            "06A4", "06A5",
-        ],
-        restore: &[],
-    },
-    Section {
-        title: "targeted query: engine ECU 7E0, replies from 7E8 only",
-        commands: &["ATSH 7E0", "ATCRA 7E8", "0902", "0101", "03"],
-        // ATAR drops the receive filter; ATSH 7DF restores the functional address.
-        restore: &["ATAR", "ATSH 7DF"],
-    },
+/// Titles of the parts of a capture, in order. Each starts with a `--- title ---` comment.
+pub const SECTIONS: [&str; 9] = [
+    IDENTITY,
+    PROTOCOL,
+    SUPPORT,
+    CODES,
+    LIVE_DATA,
+    FREEZE_FRAME,
+    MONITORS,
+    VEHICLE_INFO,
+    TARGETED,
 ];
+const IDENTITY: &str = "identity";
+const PROTOCOL: &str = "protocol, headers on";
+const SUPPORT: &str = "what each ECU supports";
+const CODES: &str = "trouble codes";
+const LIVE_DATA: &str = "live data (mode 01)";
+const FREEZE_FRAME: &str = "freeze frame (mode 02)";
+const MONITORS: &str = "on-board monitor results (mode 06)";
+const VEHICLE_INFO: &str = "vehicle information (mode 09)";
+const TARGETED: &str = "targeted query: engine ECU 7E0, replies from 7E8 only";
+
+/// Requested even if no mask lists them, so a capture has the basics when the masks can't
+/// be read, and shows how the car answers when they are unsupported.
+const ALWAYS: &[(Service, &[u8])] = &[
+    (Service::LiveData, &[0x01, 0x05, 0x0C, 0x0D]),
+    (Service::FreezeFrame, &[0x02]),
+    (Service::VehicleInfo, &[0x02, 0x04]),
+];
+
+/// The odometer. Requested alone, never combined with other signals, so that it can be
+/// found and removed when a capture is de-identified.
+pub(crate) const ODOMETER: u8 = 0xA6;
+
+/// ATAR drops the receive filter; ATSH 7DF restores the functional address.
+const RESTORE_ADDRESSING: [&str; 2] = ["ATAR", "ATSH 7DF"];
 
 /// Progress reported by [`run`] as it goes.
 #[derive(Debug)]
@@ -328,83 +319,170 @@ pub struct Summary {
     pub timeouts: Vec<String>,
     /// CAN IDs of the ECUs that answered the headers-on `0100`, in arrival order.
     pub responders: Vec<String>,
+    /// What the ECUs said they support.
+    pub support: Support,
 }
 
-/// Run `init()` and then every command in [`PLAN`], annotating the transcript with
-/// section markers and the adapter identity.
+/// Run `init()`, find out what the car supports and request all of it, annotating the
+/// transcript with section markers and the adapter identity.
 ///
 /// Adapter replies such as `NO DATA` or `UNABLE TO CONNECT` are data, not failures.
 /// Timeouts are recorded and skipped. `init()` failing, an I/O error, or an adapter that
-/// stays silent after a timeout ends the capture with `Err` (after attempting the failed section's [`Section::restore`] commands);
-/// whatever was recorded until then stays in the transcript.
+/// stays silent after a timeout ends the capture with `Err`. If that happens while only the
+/// engine ECU is addressed, the commands that undo it are still attempted (best effort), so
+/// the state doesn't leak into a later session that skips `ATZ`. Whatever was recorded until
+/// then stays in the transcript.
 pub fn run<T: Transport>(
     elm: &mut Elm<T>,
     mut on_event: impl FnMut(Event),
 ) -> Result<Summary, CommandError> {
-    let mut summary = Summary::default();
-
     on_event(Event::Section("init"));
     elm.annotate("--- init ---")?;
     elm.init()?;
-    // init() only succeeds if the reset and every setting were answered.
-    summary.answered += 1 + INIT_SETTINGS.len();
+    let mut run = Run {
+        elm,
+        // init() only succeeds if the reset and every setting were answered.
+        summary: Summary {
+            answered: 1 + INIT_SETTINGS.len(),
+            ..Summary::default()
+        },
+        on_event,
+    };
+    run.identity()?;
+    run.protocol()?;
+    run.support()?;
 
-    for section in PLAN {
-        on_event(Event::Section(section.title));
-        if let Err(e) = run_section(elm, section, &mut summary, &mut on_event) {
-            restore_after_error(elm, section.restore);
-            return Err(e);
+    run.section(CODES)?;
+    for request in [
+        ReadRequest::stored_codes(),
+        ReadRequest::pending_codes(),
+        ReadRequest::permanent_codes(),
+    ] {
+        run.send(request.as_str())?;
+    }
+    for (title, service) in [
+        (LIVE_DATA, Service::LiveData),
+        (FREEZE_FRAME, Service::FreezeFrame),
+        (MONITORS, Service::Monitors),
+        (VEHICLE_INFO, Service::VehicleInfo),
+    ] {
+        run.section(title)?;
+        let mut ids = run.summary.support.ids(service);
+        let always = ALWAYS.iter().filter(|(s, _)| *s == service);
+        ids.extend(always.flat_map(|(_, ids)| *ids));
+        for id in ids {
+            run.send(ReadRequest::item(service, id).as_str())?;
         }
     }
-    Ok(summary)
+
+    if let Err(e) = run.targeted() {
+        restore_after_error(run.elm, &RESTORE_ADDRESSING);
+        return Err(e);
+    }
+    Ok(run.summary)
 }
 
-fn run_section<T: Transport>(
-    elm: &mut Elm<T>,
-    section: &Section,
-    summary: &mut Summary,
-    on_event: &mut impl FnMut(Event),
-) -> Result<(), CommandError> {
-    elm.annotate(&format!("--- {} ---", section.title))?;
-    let mut elm_id = None;
-    let mut stn_id = None;
-    for &command in section.commands.iter().chain(section.restore) {
-        let response = match elm.command(command) {
-            Ok(r) => r,
+struct Run<'a, T: Transport, F> {
+    elm: &'a mut Elm<T>,
+    summary: Summary,
+    on_event: F,
+}
+
+impl<T: Transport, F: FnMut(Event)> Run<'_, T, F> {
+    fn section(&mut self, title: &str) -> Result<(), CommandError> {
+        (self.on_event)(Event::Section(title));
+        self.elm.annotate(&format!("--- {title} ---"))?;
+        Ok(())
+    }
+
+    /// Send one command and report it. `None` if it timed out.
+    fn send(&mut self, command: &str) -> Result<Option<Response>, CommandError> {
+        match self.elm.command(command) {
+            Ok(response) => {
+                self.summary.answered += 1;
+                (self.on_event)(Event::Sent {
+                    command,
+                    response: &response,
+                });
+                Ok(Some(response))
+            }
             Err(CommandError::Timeout { partial, .. }) => {
-                on_event(Event::Timeout {
+                (self.on_event)(Event::Timeout {
                     command,
                     partial: &partial,
                 });
-                summary.timeouts.push(command.to_string());
-                continue;
+                self.summary.timeouts.push(command.to_string());
+                Ok(None)
             }
-            Err(e) => return Err(e),
-        };
-        summary.answered += 1;
-        if let Response::Text(lines) = &response {
-            match command {
-                "ATI" => elm_id = lines.first().cloned(),
-                "STI" => stn_id = lines.first().cloned(),
-                "0100" if summary.responders.is_empty() => {
-                    summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
-                }
-                _ => {}
-            }
+            Err(e) => Err(e),
         }
-        on_event(Event::Sent {
-            command,
-            response: &response,
-        });
     }
-    if let Some(elm_id) = elm_id {
-        elm.annotate(&format!(
-            "adapter: {elm_id} / {}",
-            stn_id.as_deref().unwrap_or("not STN")
-        ))?;
-        summary.adapter = Some(AdapterInfo { elm_id, stn_id });
+
+    fn identity(&mut self) -> Result<(), CommandError> {
+        self.section(IDENTITY)?;
+        let mut first_line = |command: &str| {
+            Ok::<_, CommandError>(match self.send(command)? {
+                Some(Response::Text(lines)) => lines.into_iter().next(),
+                _ => None,
+            })
+        };
+        let elm_id = first_line("ATI")?;
+        let stn_id = first_line("STI")?;
+        self.send("ATRV")?;
+        if let Some(elm_id) = elm_id {
+            let stn = stn_id.as_deref().unwrap_or("not STN");
+            self.elm.annotate(&format!("adapter: {elm_id} / {stn}"))?;
+            self.summary.adapter = Some(AdapterInfo { elm_id, stn_id });
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn protocol(&mut self) -> Result<(), CommandError> {
+        self.section(PROTOCOL)?;
+        self.send("ATH1")?;
+        self.send("ATSP0")?;
+        // Any request makes the adapter search for the protocol.
+        let first = ReadRequest::item(Service::LiveData, 0x00);
+        if let Some(Response::Text(lines)) = self.send(first.as_str())? {
+            self.summary.responders = lines.iter().filter_map(|l| responder(l)).collect();
+        }
+        self.send("ATDP")?;
+        Ok(())
+    }
+
+    fn support(&mut self) -> Result<(), CommandError> {
+        self.section(SUPPORT)?;
+        let mut support = Support::default();
+        for service in Service::ALL {
+            support.discover(service, |request| self.send(request.as_str()))?;
+        }
+        self.summary.support = support;
+        Ok(())
+    }
+
+    /// Queries to the engine ECU alone: some basics, then its live data again with several
+    /// signals per request, to show whether the car supports that.
+    fn targeted(&mut self) -> Result<(), CommandError> {
+        self.section(TARGETED)?;
+        self.send("ATSH 7E0")?;
+        self.send("ATCRA 7E8")?;
+        for request in [
+            ReadRequest::item(Service::VehicleInfo, 0x02),
+            ReadRequest::item(Service::LiveData, 0x01),
+            ReadRequest::stored_codes(),
+        ] {
+            self.send(request.as_str())?;
+        }
+        let pids = self.summary.support.ids_of(Service::LiveData, "7E8");
+        let pids: Vec<u8> = pids.into_iter().filter(|&p| p != ODOMETER).collect();
+        for request in pids.chunks(MAX_COMBINED).filter_map(ReadRequest::live_data) {
+            self.send(request.as_str())?;
+        }
+        for command in RESTORE_ADDRESSING {
+            self.send(command)?;
+        }
+        Ok(())
+    }
 }
 
 /// Best effort: send every command and ignore the results, so the original error is the
@@ -556,36 +634,5 @@ mod tests {
         );
         assert_eq!(responder("41 00 BE 3F A8 13"), None);
         assert_eq!(responder("7E8 03 41 0D 00"), None);
-    }
-
-    fn obd_commands() -> impl Iterator<Item = &'static str> {
-        PLAN.iter()
-            .flat_map(|s| s.commands.iter().chain(s.restore).copied())
-            .filter(|c| !c.starts_with("AT") && !c.starts_with("ST"))
-    }
-
-    #[test]
-    fn plan_never_clears_codes() {
-        for cmd in obd_commands() {
-            assert!(
-                cmd.chars().all(|c| c.is_ascii_hexdigit()),
-                "{cmd:?} is not a plain OBD request"
-            );
-            assert!(!cmd.starts_with("04"), "{cmd:?} is mode 04 (clear DTCs)");
-        }
-    }
-
-    #[test]
-    fn plan_restores_functional_addressing() {
-        assert!(PLAN.iter().any(|s| !s.restore.is_empty()));
-        for s in PLAN {
-            let targets = s
-                .commands
-                .iter()
-                .any(|c| c.starts_with("ATSH") || c.starts_with("ATCRA"));
-            if targets {
-                assert_eq!(s.restore, ["ATAR", "ATSH 7DF"], "{}", s.title);
-            }
-        }
     }
 }

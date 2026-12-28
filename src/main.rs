@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use jiff::ZonedDateTime;
 
 use evoke_obd::adapter::{Elm, Response};
 use evoke_obd::capture::{self, Event, Ignition, Metadata, Vehicle};
+use evoke_obd::deidentify::Cleaned;
 use evoke_obd::transcript::{self, Recorder};
 use evoke_obd::transport::{self, ReplayTransport, SerialTransport, Transport};
 
@@ -51,6 +53,17 @@ enum Command {
         conn: Connection,
         #[command(flatten)]
         args: CaptureArgs,
+    },
+    /// Write a copy of a transcript without the VIN and other identifying data
+    ///
+    /// The original isn't changed. Writes nothing if part of the transcript can't be
+    /// checked. Keep vehicle names out of the output's file name.
+    Deidentify {
+        /// Transcript from `capture` or `--record`
+        input: PathBuf,
+        /// File to create [default: deidentified.txt, or -2, -3, ..., next to the input]
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -148,6 +161,7 @@ fn main() -> Result<()> {
         } => raw(&conn, &rec, init, show_parsed),
         Command::Info { conn, rec } => info(&conn, &rec),
         Command::Capture { conn, args } => capture(&conn, &args),
+        Command::Deidentify { input, output } => deidentify(&input, output.as_deref()),
     }
 }
 
@@ -301,6 +315,57 @@ fn capture(conn: &Connection, args: &CaptureArgs) -> Result<()> {
                 .unwrap_or_else(|re| format!("{} (rename failed: {re})", tmp.display()));
             Err(anyhow::Error::new(e)
                 .context(format!("capture stopped; partial transcript: {saved}")))
+        }
+    }
+}
+
+fn deidentify(input: &Path, output: Option<&Path>) -> Result<()> {
+    // Error messages leave out the input's contents, but not its name.
+    let text = std::fs::read_to_string(input)
+        .with_context(|| format!("reading transcript {}", input.display()))?;
+    let cleaned = evoke_obd::deidentify::deidentify(&text).context("nothing was written")?;
+
+    let (path, mut file) = match output {
+        Some(path) => {
+            let file =
+                File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
+            (path.to_path_buf(), file)
+        }
+        None => create_deidentified(input.parent().unwrap_or(Path::new("")))?,
+    };
+    if let Err(e) = file.write_all(cleaned.text.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+
+    let Cleaned {
+        vins,
+        calibration_ids,
+        blanked,
+        comments_removed,
+        ..
+    } = cleaned;
+    eprintln!("VIN replies replaced:     {vins}");
+    eprintln!("calibration IDs replaced: {calibration_ids}");
+    eprintln!("other replies zeroed:     {blanked}");
+    eprintln!("comments removed:         {comments_removed}");
+    println!("{}", path.display());
+    Ok(())
+}
+
+/// Create the first free `deidentified.txt`, `deidentified-2.txt`, ... in `dir`. The
+/// input's own name isn't reused: `capture` puts the vehicle and date in it.
+fn create_deidentified(dir: &Path) -> Result<(PathBuf, File)> {
+    let mut n = 1;
+    loop {
+        let path = dir.join(match n {
+            1 => "deidentified.txt".to_string(),
+            n => format!("deidentified-{n}.txt"),
+        });
+        match File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            Ok(file) => return Ok((path, file)),
         }
     }
 }

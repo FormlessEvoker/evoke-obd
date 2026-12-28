@@ -6,8 +6,10 @@
 //! - (later) `obd`: OBD-II modes / PIDs / DTCs on top of the adapter.
 //!
 //! [`capture`] records labelled transcripts from a real vehicle using the adapter layer.
+//! [`deidentify`] removes what identifies the car from them, so they can be shared.
 
 pub mod adapter;
 pub mod capture;
+pub mod deidentify;
 pub mod transcript;
 pub mod transport;

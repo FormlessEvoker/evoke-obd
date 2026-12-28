@@ -1,11 +1,13 @@
 //! Fixtures come from a real car. Fail if one still identifies it.
 //!
-//! Covers VINs and the vehicle and date lines of a capture header. Calibration IDs are
-//! not checked. Failures name the file and line but never print the value, since test
+//! VINs and the vehicle and date lines of a capture header are checked here, separately from
+//! the code that removes them. Everything else, such as calibration IDs, is checked by
+//! cleaning each fixture again and expecting no change. Failures name the file and line but never print the value, since test
 //! output can end up in CI logs.
 
 use evoke_obd::adapter::Response;
-use evoke_obd::transcript::unescape;
+use evoke_obd::deidentify::deidentify;
+use evoke_obd::transcript::{self, unescape};
 
 /// The VIN every fixture uses in place of the real one.
 const FAKE_VIN: &str = "TESTCAR0000000001";
@@ -115,6 +117,22 @@ fn fixtures_do_not_identify_the_car() {
     }
     assert!(checked > 0, "no fixtures found in {dir}");
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn cleaning_a_fixture_changes_no_reply() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // Comments may differ: fixtures have handwritten ones.
+        let cleaned = deidentify(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let before = transcript::parse(&text).unwrap();
+        let after = transcript::parse(&cleaned.text).unwrap();
+        // Not assert_eq, which would print the values.
+        assert!(before == after, "{name}: has identifying data");
+    }
 }
 
 /// `vin` as the adapter reports it, with CAN headers on and off.

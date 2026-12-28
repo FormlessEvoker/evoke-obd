@@ -26,6 +26,10 @@ pub enum CommandError {
     Timeout { timeout: Duration, partial: String },
     #[error("unexpected response to {command}: {response:?}")]
     Unexpected { command: String, response: Response },
+    /// Not sent: it isn't exactly one command. A bare carriage return repeats the
+    /// adapter's last command, and an embedded one sends two.
+    #[error("not a single adapter command: {0:?}")]
+    InvalidCommand(String),
     /// An earlier command got no answer and the adapter couldn't be brought back in step,
     /// so this command was not sent. Trying again makes another attempt; after a few, only
     /// reopening the connection helps.
@@ -88,6 +92,8 @@ pub struct Elm<T: Transport> {
     recorder: Option<Recorder>,
     /// Bytes received after the last prompt that was consumed.
     rx: Vec<u8>,
+    /// We gave up partway through a reply, so the text up to the next prompt is its end.
+    mid_reply: bool,
     /// Commands sent whose replies haven't been accounted for. Empty when in step.
     unanswered: Vec<sync::Unanswered>,
     late_reply: Option<LateReply>,
@@ -100,6 +106,7 @@ impl<T: Transport> Elm<T> {
             timeout: DEFAULT_TIMEOUT,
             recorder: None,
             rx: Vec::new(),
+            mid_reply: false,
             unanswered: Vec::new(),
             late_reply: None,
         }
@@ -141,11 +148,15 @@ impl<T: Transport> Elm<T> {
     /// answer to another command; see [`Elm::take_late_reply`].
     pub fn exchange(&mut self, command: &str) -> Result<Reply, CommandError> {
         let command = command.trim();
+        if command.is_empty() || command.contains(char::is_control) {
+            return Err(CommandError::InvalidCommand(command.to_string()));
+        }
         if !self.unanswered.is_empty() {
             self.resync()?;
         }
         self.transport.clear_input()?;
         self.rx.clear();
+        self.mid_reply = false;
 
         let sent = self.write_command(command)?;
         match self.read_reply(sent + self.timeout)? {
@@ -153,6 +164,7 @@ impl<T: Transport> Elm<T> {
                 text,
                 first_data,
                 at,
+                ..
             } => {
                 self.unanswered.clear();
                 let timing = Timing {
@@ -208,6 +220,7 @@ impl<T: Transport> Elm<T> {
                     text,
                     first_data,
                     at: now,
+                    continued: std::mem::take(&mut self.mid_reply),
                 });
             }
             if !self.rx.is_empty() {
@@ -215,6 +228,7 @@ impl<T: Transport> Elm<T> {
             }
             if now >= deadline {
                 let partial = String::from_utf8_lossy(&self.rx).into_owned();
+                self.mid_reply |= !self.rx.is_empty();
                 self.rx.clear();
                 return Ok(Received::Partial(partial));
             }
@@ -324,6 +338,8 @@ enum Received {
         text: String,
         first_data: Option<Instant>,
         at: Instant,
+        /// `text` is only the end of a reply whose start came as [`Received::Partial`].
+        continued: bool,
     },
     /// The deadline passed first.
     Partial(String),

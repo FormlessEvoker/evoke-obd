@@ -142,12 +142,15 @@ impl<T: Transport> Elm<T> {
                     text,
                     first_data,
                     at,
+                    continued,
                 } => {
-                    let answered = matches!(
-                        Response::parse(probe.command, &text),
-                        Response::Text(lines)
-                            if matches!(lines.as_slice(), [l] if (probe.recognizes)(l))
-                    );
+                    // The end of a longer reply can look like a probe's answer.
+                    let answered = !continued
+                        && matches!(
+                            Response::parse(probe.command, &text),
+                            Response::Text(lines)
+                                if matches!(lines.as_slice(), [l] if (probe.recognizes)(l))
+                        );
                     if !answered {
                         self.discarded(&text)?;
                         continue;

@@ -293,3 +293,56 @@ fn reply_to_a_failed_write_is_not_taken_for_the_next_answer() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(transcript::parse(&text).unwrap().len(), 1, "{text}");
 }
+
+/// The end of a reply cut in two by a deadline can look like a probe's answer: here
+/// `...09 EC` arrives as `...09 E` and `C`, and `C` is a valid answer to `ATDPN`.
+#[test]
+fn end_of_a_split_reply_is_not_taken_for_a_probe_answer() {
+    let mut sim = SimAdapter::new(WhenBusy::Queue, &[("010D", 0, SPEED)]);
+    let start = Instant::now();
+    for (ms, text) in [
+        (270, "7E8 04 41 0C 09 E"),
+        (310, "C \r\r>"),
+        (325, "7E8 03 41 0D FF \r\r>"), // stale: must not answer 010D
+    ] {
+        sim.output
+            .push_back((start + Duration::from_millis(ms), text.into()));
+    }
+    let mut elm = Elm::new(sim).with_timeout(TIMEOUT);
+    assert_timeout(elm.exchange("ATI"));
+    let r = elm.exchange("010D");
+    assert!(matches!(r, Err(CommandError::OutOfSync)), "{r:?}");
+    assert_eq!(elm.send_raw("010D").unwrap(), SPEED);
+    assert_eq!(elm.into_transport().sent, ["ATI", "ATRV", "ATDPN", "010D"]);
+}
+
+/// A bare carriage return repeats the adapter's last command, and an embedded one sends
+/// two commands, so either would break the count of replies to expect.
+#[test]
+fn only_single_commands_are_sent() {
+    let mut elm = elm(WhenBusy::Stop, &[]);
+    for command in ["", "  ", "\r", "ATI\rATRV", "ATI\n", "ATI\0"] {
+        let trimmed_ok = command.trim() == "ATI";
+        let r = elm.exchange(command);
+        if trimmed_ok {
+            r.unwrap();
+        } else {
+            assert!(
+                matches!(r, Err(CommandError::InvalidCommand(_))),
+                "{command:?}: {r:?}"
+            );
+        }
+    }
+    assert_eq!(elm.into_transport().sent, ["ATI"]);
+}
+
+/// Replaying a partial reply that was cut off by the interruption.
+#[test]
+fn interrupted_partial_reply_replays() {
+    let t = "> 010C\n! 7E8 04\n> ATI\n< ELM327 v1.4b\\r\\r\n> 010D\n< 7E8 03 41 0D 00 \\r\\r\n";
+    let mut replay =
+        Elm::new(ReplayTransport::new(transcript::parse(t).unwrap())).with_timeout(TIMEOUT);
+    assert_timeout(replay.exchange("010C"));
+    assert_eq!(replay.send_raw("010D").unwrap(), SPEED);
+    assert_eq!(replay.into_transport().remaining(), 0);
+}

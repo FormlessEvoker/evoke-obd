@@ -11,12 +11,15 @@ use crate::transcript::Exchange;
 ///
 /// A timed-out exchange plays back its partial response with no `>` prompt, so the
 /// caller times out again. Its late reply, if one was recorded, follows once the caller
-/// has given up ([`Transport::timed_out`]).
+/// has given up ([`Transport::timed_out`]). Otherwise the next byte written interrupts it
+/// and is answered with a prompt, as on an ELM327.
 pub struct ReplayTransport {
     exchanges: VecDeque<Exchange>,
     pending_cmd: Vec<u8>,
     output: VecDeque<u8>,
     late: Option<String>,
+    /// The last command timed out for good and hasn't been interrupted.
+    stalled: bool,
 }
 
 impl ReplayTransport {
@@ -26,6 +29,7 @@ impl ReplayTransport {
             pending_cmd: Vec::new(),
             output: VecDeque::new(),
             late: None,
+            stalled: false,
         }
     }
 
@@ -38,6 +42,10 @@ impl ReplayTransport {
 impl Transport for ReplayTransport {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         for &b in data {
+            if std::mem::take(&mut self.stalled) {
+                self.output.push_back(b'>');
+                continue;
+            }
             if b != b'\r' {
                 self.pending_cmd.push(b);
                 continue;
@@ -59,6 +67,7 @@ impl Transport for ReplayTransport {
                 ));
             }
             self.output.extend(next.response.as_bytes());
+            self.stalled = next.timed_out && next.late.is_none();
             self.late = next.late;
             if !next.timed_out {
                 self.output.push_back(b'>');

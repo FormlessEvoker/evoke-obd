@@ -653,6 +653,9 @@ power would widen the window after a drive. The server's design is open until on
   cars.
 - Whether polling holds up on a real car: the start-up time, combined replies while driving,
   and recovery after the ignition is turned off and on.
+- Whether echo is on again after a real `LV RESET`. The poller relies on it to notice a
+  restart whose message was never read. If it isn't, the session ends only after 10 failed
+  requests.
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
   can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID

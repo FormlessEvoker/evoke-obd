@@ -3,7 +3,8 @@
 //! One exchange per `>` / `<` line pair. The response is everything the adapter sent
 //! before its `>` prompt, with `\r`, `\n` and `\\` escaped so it fits on one line and
 //! round-trips byte-for-byte. A command that got no prompt before the timeout has a `!`
-//! line instead, holding whatever partial response arrived (often nothing).
+//! line instead, holding whatever partial response arrived (often nothing). If the rest
+//! turned up later, before anything else was sent, a `~` line after it holds the rest.
 //!
 //! ```text
 //! # comments and blank lines are ignored
@@ -11,6 +12,9 @@
 //! < ELM327 v1.4b\r\r
 //! > 0904
 //! !
+//! > 010C
+//! ! 7E8 04
+//! ~  41 0C 09 EC \r\r
 //! ```
 
 use std::fs::OpenOptions;
@@ -24,6 +28,8 @@ pub struct Exchange {
     pub response: String,
     /// No `>` prompt arrived before the timeout.
     pub timed_out: bool,
+    /// Only if `timed_out`: what arrived after the timeout, up to the `>` prompt.
+    pub late: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,9 +71,19 @@ pub fn parse(text: &str) -> Result<Vec<Exchange>, TranscriptError> {
                 command,
                 response: unescape(resp),
                 timed_out: line.starts_with('!'),
+                late: None,
             });
+        } else if let Some(rest) = line.strip_prefix('~') {
+            let last = out
+                .last_mut()
+                .filter(|ex: &&mut Exchange| pending.is_none() && ex.timed_out && ex.late.is_none())
+                .ok_or_else(|| err(n, "late reply without a timeout"))?;
+            last.late = Some(unescape(rest.strip_prefix(' ').unwrap_or(rest)));
         } else {
-            return Err(err(n, "expected a line starting with '>', '<', '!' or '#'"));
+            return Err(err(
+                n,
+                "expected a line starting with '>', '<', '!', '~' or '#'",
+            ));
         }
     }
     if pending.is_some() {
@@ -119,6 +135,15 @@ impl Recorder {
         let marker = if ex.timed_out { '!' } else { '<' };
         writeln!(self.out, "> {}", ex.command)?;
         writeln!(self.out, "{marker} {}", escape(&ex.response))?;
+        if let Some(late) = &ex.late {
+            writeln!(self.out, "~ {}", escape(late))?;
+        }
+        self.out.flush()
+    }
+
+    /// Completes the last recorded exchange, a timeout, with what arrived afterwards.
+    pub fn record_late(&mut self, rest: &str) -> io::Result<()> {
+        writeln!(self.out, "~ {}", escape(rest))?;
         self.out.flush()
     }
 }
@@ -190,6 +215,7 @@ mod tests {
                 command: "ATI".into(),
                 response: "ELM327 v1.4b\r\r".into(),
                 timed_out: false,
+                late: None,
             })
             .unwrap();
         }
@@ -210,7 +236,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_late_replies() {
+        let ex = parse("> 010C\n! 41\n# comment\n~  0C\\r\n> ATI\n< x\n").unwrap();
+        assert_eq!(ex.len(), 2);
+        assert_eq!(ex[0].response, "41");
+        assert_eq!(ex[0].late.as_deref(), Some(" 0C\r"));
+        assert_eq!(ex[1].late, None);
+    }
+
+    #[test]
     fn rejects_orphans() {
+        assert!(parse("~ x\n").is_err());
+        assert!(parse("> ATI\n< x\n~ y\n").is_err());
+        assert!(parse("> ATI\n!\n~ x\n~ y\n").is_err());
+        assert!(parse("> ATI\n!\n> ATI\n~ y\n").is_err());
         assert!(parse("< OK\n").is_err());
         assert!(parse("!\n").is_err());
         assert!(parse("> ATI\n> ATRV\n").is_err());

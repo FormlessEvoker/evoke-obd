@@ -63,74 +63,51 @@ fn full_capture_replays_and_records_identically() {
     );
 }
 
-/// Replays a transcript but goes silent (no bytes, no prompt) for one command, like an
-/// adapter that hangs. Its `clear_input` discards the late reply, as a serial port would.
-struct HangsOn {
-    inner: ReplayTransport,
-    command: &'static str,
-    silent: bool,
-}
-
-impl Transport for HangsOn {
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.silent = data.trim_ascii() == self.command.as_bytes();
-        self.inner.write_all(data)
+/// The fixture with `0904` timing out: answered late, or not at all, in which case the
+/// adapter is probed with `ATI` before the capture goes on.
+fn fixture_with_timeout(late: bool) -> Vec<Exchange> {
+    let mut exchanges = fixture();
+    let at = exchanges
+        .iter()
+        .position(|ex| ex.command == "0904")
+        .unwrap();
+    let reply = std::mem::take(&mut exchanges[at].response);
+    exchanges[at].timed_out = true;
+    if late {
+        exchanges[at].late = Some(reply);
+    } else {
+        let probe = exchanges.iter().find(|ex| ex.command == "ATI").unwrap();
+        exchanges.insert(at + 1, probe.clone());
     }
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.silent {
-            Ok(0)
-        } else {
-            self.inner.read(buf)
-        }
-    }
-    fn clear_input(&mut self) -> io::Result<()> {
-        let mut sink = [0u8; 256];
-        while self.inner.read(&mut sink)? > 0 {}
-        Ok(())
-    }
+    exchanges
 }
 
 #[test]
 fn timeout_is_noted_and_capture_continues() {
-    let out = scratch("timeout.txt");
-    let transport = HangsOn {
-        inner: ReplayTransport::new(fixture()),
-        command: "0904",
-        silent: false,
-    };
-    let mut elm = Elm::new(transport)
-        .with_timeout(Duration::from_millis(20))
-        .with_recorder(Recorder::create_new(&out).unwrap());
+    for late in [true, false] {
+        let expected = fixture_with_timeout(late);
+        let out = scratch(&format!("timeout-{late}.txt"));
+        let mut elm = Elm::new(ReplayTransport::new(expected.clone()))
+            .with_timeout(Duration::from_millis(20))
+            .with_recorder(Recorder::create_new(&out).unwrap());
 
-    let mut timeouts = 0;
-    let summary = capture::run(&mut elm, |e| {
-        if matches!(e, Event::Timeout { .. }) {
-            timeouts += 1;
-        }
-    })
-    .unwrap();
+        let mut timeouts = 0;
+        let summary = capture::run(&mut elm, |e| {
+            if matches!(e, Event::Timeout { .. }) {
+                timeouts += 1;
+            }
+        })
+        .unwrap();
 
-    assert_eq!(summary.timeouts, ["0904"]);
-    assert_eq!(summary.answered, fixture().len() - 1);
-    assert_eq!(timeouts, 1);
-    assert_eq!(elm.into_transport().inner.remaining(), 0);
-    let text = std::fs::read_to_string(&out).unwrap();
-    assert!(text.contains("> 0904\n! \n"), "{text}");
-    let recorded = transcript::parse(&text).unwrap();
-    assert_eq!(recorded.len(), fixture().len());
-    let timed_out: Vec<_> = recorded.iter().filter(|ex| ex.timed_out).collect();
-    assert_eq!(timed_out.len(), 1);
-    assert_eq!(timed_out[0].command, "0904");
-
-    // The generated transcript replays through the same plan, timeout included.
-    let again = scratch("timeout-replayed.txt");
-    let mut elm = Elm::new(ReplayTransport::new(recorded))
-        .with_timeout(Duration::from_millis(20))
-        .with_recorder(Recorder::create_new(&again).unwrap());
-    let summary = capture::run(&mut elm, |_| {}).unwrap();
-    assert_eq!(summary.timeouts, ["0904"]);
-    assert_eq!(elm.into_transport().remaining(), 0);
-    assert_eq!(std::fs::read_to_string(&again).unwrap(), text);
+        assert_eq!(summary.timeouts, ["0904"]);
+        assert_eq!(summary.answered, fixture().len() - 1);
+        assert_eq!(timeouts, 1);
+        assert_eq!(elm.take_late_reply().is_some(), late);
+        assert_eq!(elm.into_transport().remaining(), 0);
+        // So the recording replays the same way, recovery included.
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(transcript::parse(&text).unwrap(), expected, "{text}");
+    }
 }
 
 #[test]
@@ -180,6 +157,9 @@ fn failure_in_targeted_section_still_restores_addressing() {
         .map(|ex| ex.command)
         .collect();
     assert_eq!(skipped, ["0902", "0101", "03"]);
+    // Whether the adapter got `ATCRA 7E8` is unknown, so it is probed first.
+    let probe = exchanges.iter().find(|ex| ex.command == "ATI").unwrap();
+    exchanges.insert(at + 1, probe.clone());
 
     let out = scratch("restore.txt");
     let transport = FailsOn {
@@ -187,19 +167,21 @@ fn failure_in_targeted_section_still_restores_addressing() {
         command: "ATCRA 7E8",
         sent: Vec::new(),
     };
-    let mut elm = Elm::new(transport).with_recorder(Recorder::create_new(&out).unwrap());
+    let mut elm = Elm::new(transport)
+        .with_timeout(Duration::from_millis(20))
+        .with_recorder(Recorder::create_new(&out).unwrap());
     let err = capture::run(&mut elm, |_| {}).unwrap_err();
     assert!(err.to_string().contains("link dropped"), "{err}");
 
     let transport = elm.into_transport();
     assert_eq!(transport.inner.remaining(), 0);
     assert_eq!(
-        transport.sent[transport.sent.len() - 3..],
-        ["ATCRA 7E8", "ATAR", "ATSH 7DF"]
+        transport.sent[transport.sent.len() - 5..],
+        ["ATCRA 7E8", "", "ATI", "ATAR", "ATSH 7DF"]
     );
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(
-        text.contains("# restoring adapter state after the error\n> ATAR\n"),
+        text.contains("# restoring adapter state after the error\n> ATI\n"),
         "{text}"
     );
 }

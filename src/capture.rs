@@ -19,7 +19,9 @@ use crate::transport::Transport;
 /// 2: timeouts are recorded as `!` lines (format 1 only wrote a `# timeout:` comment).
 /// 3: mode 06 queries added to the plan. Some development captures labelled format 2
 /// already contain them.
-pub const FORMAT_VERSION: u32 = 3;
+/// 4: late replies are recorded as `~` lines, commands sent to recover from a timeout
+/// appear in the transcript, and each reply has a comment with its timing.
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Ignition state, as declared by the person running the capture (never inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,8 +334,8 @@ pub struct Summary {
 /// section markers and the adapter identity.
 ///
 /// Adapter replies such as `NO DATA` or `UNABLE TO CONNECT` are data, not failures.
-/// Timeouts are recorded and skipped. `init()` failing, or an I/O error, ends the capture
-/// with `Err` (after attempting the failed section's [`Section::restore`] commands);
+/// Timeouts are recorded and skipped. `init()` failing, an I/O error, or an adapter that
+/// stays silent after a timeout ends the capture with `Err` (after attempting the failed section's [`Section::restore`] commands);
 /// whatever was recorded until then stays in the transcript.
 pub fn run<T: Transport>(
     elm: &mut Elm<T>,

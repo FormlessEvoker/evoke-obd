@@ -19,6 +19,9 @@ pub trait Transport {
     fn clear_input(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// The caller stopped waiting for a reply. Real links ignore this; a replay uses it
+    /// to release a late reply at the right moment.
+    fn timed_out(&mut self) {}
 }
 
 impl<T: Transport + ?Sized> Transport for Box<T> {
@@ -30,5 +33,8 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     }
     fn clear_input(&mut self) -> io::Result<()> {
         (**self).clear_input()
+    }
+    fn timed_out(&mut self) {
+        (**self).timed_out()
     }
 }

@@ -10,8 +10,9 @@ ELM327/STN adapter. Implemented so far:
 
 - `transport`: byte pipe trait, `SerialTransport`, `ReplayTransport`.
 - `transcript`: plain-text `> cmd` / `< response` format, `Recorder`, `load`/`parse`.
-- `adapter`: `Elm<T>` with `send_raw`, `command`, `init`, `identify`, `voltage`, `protocol`;
-  `Response` parser (`Ok`, `NoData`, `Unknown`, `Error`, `Text`).
+- `adapter`: `Elm<T>` with `exchange` (reply and timing), `send_raw`, `command`, `init`, `identify`, `voltage`, `protocol`;
+  `Response` parser (`Ok`, `NoData`, `Unknown`, `Error`, `Text`). After a timeout it gets
+  back in step with the adapter before sending anything else (section 6).
 - `capture`: labelled, read-only capture runs (section 4).
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`.
 
@@ -203,7 +204,10 @@ The prompt tells the person to put the car in that state and press Enter.
 A command that times out is recorded as a `!` line holding the partial response
 (capture format 2; format 1 only wrote a `# timeout:` comment, so its timeouts can't be
 replayed). The capture warns and continues, and replaying the transcript reproduces the
-timeout. `init()` failing or an I/O error ends the run as `-partial`; if that happens in
+timeout. Since format 4, a reply that arrives late is added as a `~` line, commands sent to
+recover are recorded like any other, and each reply has a comment with its timing.
+`init()` failing, an I/O error or an adapter that stays silent after a timeout ends the
+run as `-partial`; if that happens in
 the targeted section, `ATAR` and `ATSH 7DF` are still attempted first.
 
 Ctrl-C is not handled: an interrupted run leaves its `.tmp-*` file, and the next
@@ -271,18 +275,25 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
 
 ### Phase 2a: first drives
 
-1. Fix late replies after a timeout. Input is cleared before each command, but a reply that
-   arrives after that could still be recorded against the next command. Likely fix: after a
-   timeout, wait for the late prompt or a short quiet period before sending anything else.
-   This comes first because a mismatched reply in a log is a wrong reading. Checking that
-   a reply matches its request catches many cases, but not a repeat of the same request.
+1. Late replies after a timeout. **Implemented** (`src/adapter/sync.rs`), tested against a
+   simulated adapter but not yet on the car. Replies don't say which command they answer, so
+   a late one could be recorded against the next command. After a timeout, the adapter
+   layer waits briefly for the old reply. If none comes, it interrupts the adapter and
+   sends a harmless probe (`ATI`, `ATRV` or `ATDPN`) whose answer can't be confused with an
+   old one. If that fails too, the next command isn't sent and the caller gets an error; it
+   can try again, call `init()` or reopen the port. The adapter is never reset silently,
+   since that would lose the headers and filters.
+   **Rule: a gap is better than a doubtful reading.** A late reply is kept as evidence, with
+   its latency, but is never a reading.
 2. Polling session: headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10),
-   with a schedule per signal. The captures hold no timing data, so record how long each
-   request takes and measure what the adapter and ECU sustain. Restore addressing on exit,
+   with a schedule per signal. Check that every reply comes from the expected ECU and names
+   the requested signal, and log a mismatch as an error. Slow down after timeouts and
+   errors, up to a fixed maximum rate that is never exceeded. Restore addressing on exit,
    as `capture` does.
 3. Storage in SQLite, using small, fully synced transactions so that a power cut loses only
    the last few seconds. Each sample holds the request, raw reply or timeout, a boot ID,
-   monotonic time and wall-clock time. Each run also records the tool version and adapter,
+   wall-clock time, and the monotonic times when the request was sent, the first data
+   arrived and the reply was complete. Each run also records the tool version and adapter,
    plus a short log of errors, reconnects and restarts. Logs live in a git-ignored folder.
 4. Raspberry Pi 3B on Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on the
    development machine and copy the binary over, since compiling on a Pi 3B is slow.
@@ -317,6 +328,10 @@ The Pi's green activity LED may be enough; otherwise use an LED on the GPIO pins
   parked. Samples are still ordered by boot and monotonic time.
 - systemd watchdog, so that a logger that freezes without exiting is restarted too.
 - Tune the intervals below using the timings measured in 2a.
+- Latency-based throttling: slow down when a request type stays well above its own usual
+  latency, then recover gradually to the maximum rate. Set the thresholds from logged
+  drives. Latency also includes the adapter, USB and the Pi, so it is a hint of strain on
+  the ECU, not a measurement, and low latency never justifies going faster.
 
 ### Getting data off
 

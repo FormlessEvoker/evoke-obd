@@ -14,6 +14,9 @@ pub const MAX_COMBINED: usize = 6;
 /// The freeze-frame item with the code that stored the frame, or zero if there is none.
 pub const FREEZE_FRAME_CODE: u8 = 0x02;
 
+/// The vehicle information item with the VIN.
+pub(crate) const VIN: u8 = 0x02;
+
 /// The odometer. Requested alone, never combined with other signals, so that it can be
 /// found and removed when a capture is de-identified.
 pub(crate) const ODOMETER: u8 = 0xA6;

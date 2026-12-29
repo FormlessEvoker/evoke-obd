@@ -22,7 +22,9 @@ ELM327/STN adapter. Implemented so far:
   sessions on a car.
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`,
   `deidentify`.
-- CI on pull requests and `main`: formatting, clippy, tests and a build for a 64-bit
+- `evoke-obd-logger`, a second crate in the same workspace: the record format and the file
+  writer, and the program that keeps sessions going (section 6).
+- CI on pull requests and `main`, for both crates: formatting, clippy, tests and a build for a 64-bit
   Raspberry Pi. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
   fake one, names the vehicle or date, or has anything else `deidentify` would replace.
 
@@ -376,8 +378,8 @@ committing it.
 | Phase | Outcome | Status |
 |---|---|---|
 | 1. Capture | Labelled snapshots (section 4) | Done |
-| 2a. Plug-in logger: first drives | Plug in a Raspberry Pi for a drive and it logs timed raw replies (section 6) | Next |
-| 2b. Plug-in logger: refinements | Reliable dates, freeze detection, tuned polling (section 6) | |
+| 2a. Plug-in logger: first drives | Plug in a Raspberry Pi for a drive and it logs timed raw replies (section 6) | In progress |
+| 2b. Plug-in logger: refinements | Freeze detection, tuned polling (section 6) | |
 | 3. Permanent install | The Pi and adapter stay in the car (section 7) | Optional |
 | 4. Decoding and trends | OBD layer, then analysis of logged drives (section 8) | |
 | 5. Hold-up power | Rides through cranking, shuts down cleanly (section 9) | |
@@ -416,8 +418,8 @@ front.
   keeps the "never clear codes" rule in one place.
 - The adapter handles one request at a time and keeps its settings between requests, so a
   single process owns the port.
-- Build polling in the library first, and create the logger crate when work on storage
-  starts. Separate repositories would only make sense if others start using the library or
+- The library and CLI still share one crate, with the logger as a second one. Splitting them
+  can wait until something needs it. Separate repositories would only make sense if others start using the library or
   the two need separate releases.
 - On the Pi the logger is one Rust binary run by systemd. Elixir there (supervising the
   binary through a Port, or under Nerves) was considered and dropped: it adds parts without
@@ -462,7 +464,9 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    (findings 40 to 43), but not yet while driving or on the Pi.
    - Headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10). Addressing is
      restored on exit, also after an error.
-   - It starts by reading the masks and each live signal alone, to learn its length
+   - It reads the VIN first and reports it, so that every log can say which car it is from.
+     Without one, polling goes on.
+   - Then it reads the masks and each live signal alone, to learn its length
      (finding 32). Those replies are reported like all others, so that combined ones can be
      split later. This takes about 16 s on the first vehicle, including the protocol search
      (finding 40), so a drive that starts right away has no samples at first.
@@ -481,28 +485,61 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    - A signal that is listed but couldn't be read at the start is requested alone, with the
      codes, for the rest of the session.
    - The odometer is read only once, at the start.
-4. Storage in `evoke-obd-logger`, as described under "Log files" below, and its settings
-   file (see "Settings"). One session can span an engine restart (finding 41), so engine
+4. Storage in `evoke-obd-logger`, as described under "Log files" below. **Implemented**
+   (`evoke-obd-logger/src/log.rs`), with the program around it, tested against a simulated
+   car but not yet on a real one or on the Pi.
+   - When a session ends, it waits, opens the port again and starts a new one. The wait
+     doubles from 2 s to 10 s, and starts over once a session got as far as polling.
+   - Files are written on a separate thread, so that a slow SD card can't delay polling. If
+     writing fails, or falls 1000 records behind, the program exits with an error.
+   - Asked to stop (SIGTERM or Ctrl-C), it ends the session, which can take until its setup
+     is done, and forces the log to the card.
+
+   Still to do: the settings file (see "Settings"). Until then the port and log folder are
+   command-line options. One session can span an engine restart (finding 41), so engine
    runs have to be told apart from the data, e.g. by the run-time counter.
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
    the development machine and copy the binary over, since compiling on a Pi 3B is slow.
 6. Automatic start and status light (below).
-7. First drives. Note each drive's date by hand until the clock module is fitted.
+7. First drives. Until the clock module is fitted, note each drive's date and start time by
+   hand, or let the Pi join a phone hotspot during the drive so that it sets its own time.
+8. Clock module, when it arrives; nothing waits for it, and the logger needs no change. The
+   Pi 3B has no battery-backed clock and boots offline in the car, and trends need dates.
+   Prefer a DS3231 board made for a non-rechargeable coin cell; it draws nothing from the car
+   while parked.
 
 There are no laptop drives: a laptop is for development and, at most, short tests while
 parked.
 
 **Log files.** Line-delimited JSON (LDJSON), one file per run.
-- One record per line. Record types cover run details (tool version, adapter, boot ID),
-  samples, errors (including late replies, reconnects and restarts) and clock changes.
-- A sample holds the request, the raw reply or timeout, wall-clock time, and the monotonic
-  times when the request was sent, the first data arrived and the reply was complete.
+- One record per line. `evoke-obd-logger/src/record.rs` defines them.
+- The first line is a header: VIN, tool and format version, adapter, boot ID, start time and
+  settings. If the VIN couldn't be read, the header says so and the car is logged anyway.
+- **A file never holds two VINs.** Another VIN starts a new file. So does a session in which
+  the VIN couldn't be read, once it has a sample, if the current file has a VIN: it may be
+  another car. If it was the same one after all, its drive is spread over several files.
+- Every line has the monotonic time since the run started, the wall-clock time and the number
+  of its polling session. Signal lengths are learned per session, so splitting combined
+  replies needs that number.
+- A sample holds the request, the raw reply, and the monotonic times when the request was
+  sent, the first data arrived and the reply was complete. Failures, late replies and jumps
+  of the wall clock have records of their own.
+- Files are named by number, UTC time and the start of the boot ID, such as
+  `000042_20261229T183005Z_3f9a1c.ldjson`. The VIN stays out of the name.
+- The number keeps files in order when the Pi's time is wrong. The last one is kept in a file
+  called `counter` in the log folder, so logs can be deleted once copied. If it is lost, the
+  highest number among the logs is used.
+- The header says whether the Pi has a working hardware clock and whether its time was set
+  from the network, with both times of that check, since the clock can be set between a
+  record and the check. If neither, don't trust the dates, unless a clock change follows:
+  that corrects the whole run.
+- Logs identify the car. `deidentify` only handles transcripts, so don't share them.
 - Append whole lines and force them to the card (`fsync`) every few seconds. Linux can
   otherwise hold writes in memory for a while, so a power cut would lose more than the
   last line.
 - Start a new file each run and never reopen an old one, so a damaged file affects only one
   run. Create it when the first sample arrives, so that booting indoors leaves no empty
-  files. There is no `.part` naming, because almost every run ends with a power cut and
+  files. The latest 200 records from before that are kept in memory and written then. There is no `.part` naming, because almost every run ends with a power cut and
   would never be renamed.
 - A broken last line is expected: readers skip it and nothing repairs it. A broken line
   anywhere else is reported, since it could mean card damage.
@@ -544,9 +581,6 @@ The Pi's green activity LED may be enough; otherwise use an LED on the GPIO pins
 
 ### Phase 2b: refinements
 
-- Clock module. The Pi 3B has no battery-backed clock and boots offline in the car. Prefer
-  a DS3231 board made for a non-rechargeable coin cell; it draws nothing from the car while
-  parked. Samples are still ordered by boot and monotonic time.
 - systemd watchdog, so that a logger that freezes without exiting is restarted too.
 - Tune the intervals below using the timings measured in 2a.
 - Latency-based throttling: slow down when a request type stays well above its own usual
@@ -582,7 +616,7 @@ Combined requests make this cheap. The intervals are starting points:
 | About 5 s | Every other supported mode 01 signal, six per request | About 1.2 |
 | About 10 s | Misfire counts for each supported cylinder (`06A2` onward) | 0.4 |
 | About 1 min | Stored codes `03`, pending codes `07` | Under 0.1 |
-| Once per run | Support masks, freeze-frame data (mode `02`) | |
+| Once per session | VIN, support masks, freeze-frame data (mode `02`) | |
 
 That is under 3 requests per second. The maximum stays at 5, well below what the adapter and
 ECU can sustain (finding 24). Signals a vehicle doesn't support are skipped.

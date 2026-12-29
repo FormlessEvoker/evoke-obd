@@ -11,7 +11,7 @@
 //!    the setup is done. Let it run for a few minutes, then turn the ignition off and on.
 //!    Runs polling sessions, and starts a new one whenever one ends.
 //!
-//! Every reply is recorded in `captures/`. The sessions read the odometer, so run
+//! Every reply is recorded in `captures/`. The sessions read the VIN and odometer, so run
 //! `evoke-obd deidentify` on a transcript before sharing it.
 
 use std::path::{Path, PathBuf};
@@ -379,6 +379,8 @@ impl Counts {
                     late.command
                 ))
             }
+            // Not shown, since it identifies the car.
+            Event::Vehicle { vin } => vin.is_none().then(|| "the VIN couldn't be read".into()),
             Event::Split { request } => {
                 self.splits += 1;
                 Some(format!("{request} split up"))

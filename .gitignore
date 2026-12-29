@@ -1,3 +1,6 @@
 /target
+# Logs identify the car.
+*.ldjson
+/logs/
 captures/*
 !captures/.gitkeep

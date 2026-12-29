@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::path::Path;
 
 use evoke_obd::transcript;
 use evoke_obd::transport::Transport;
@@ -39,10 +40,12 @@ pub struct Car {
 impl Car {
     pub fn new(fixtures: &[&str]) -> Self {
         let mut replies = HashMap::new();
+        // The tests of other crates in this workspace use this file too.
+        let mut dirs = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors();
+        let dir = dirs.find_map(|d| Some(d.join("tests/fixtures")).filter(|d| d.is_dir()));
+        let dir = dir.expect("find the fixtures");
         for name in fixtures {
-            let dir = env!("CARGO_MANIFEST_DIR");
-            let path = format!("{dir}/tests/fixtures/{name}.txt");
-            for ex in transcript::load(path.as_ref()).expect("load fixture") {
+            for ex in transcript::load(&dir.join(format!("{name}.txt"))).expect("load fixture") {
                 // The first one, sent to all ECUs.
                 replies.entry(ex.command).or_insert(ex.response);
             }

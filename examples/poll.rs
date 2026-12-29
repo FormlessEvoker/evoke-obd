@@ -29,6 +29,9 @@ use evoke_obd::transport::{SerialTransport, Transport};
 
 /// Longest wait for one voltage reading.
 const READING_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest further wait for a reply that timed out, and for each step of getting back in
+/// step if it never comes.
+const LATE_WAIT: Duration = Duration::from_secs(2);
 /// Pause before a new session.
 const RETRY_PAUSE: Duration = Duration::from_secs(2);
 
@@ -101,19 +104,25 @@ fn voltage(transport: SerialTransport, path: &Path, duration: Duration) -> Resul
 
     let start = Instant::now();
     let mut buffer = Vec::new();
-    // What had arrived of a reply that timed out.
-    let mut unfinished = String::new();
     let mut readings: Vec<f32> = Vec::new();
     let (mut zeros, mut timeouts, mut resets, mut echoes) = (0, 0, 0, 0);
     let mut longest = Duration::ZERO;
     let mut second: Vec<f32> = Vec::new();
     let mut seconds_shown = 0;
+    // Set if the adapter stopped answering and the check had to end early.
+    let mut lost = false;
 
     println!("crank the engine now ({} s)", duration.as_secs());
-    while start.elapsed() < duration {
+    while start.elapsed() < duration && !lost {
         let sent = Instant::now();
         transport.write_all(format!("{COMMAND}\r").as_bytes())?;
-        let (text, timed_out) = read_reply(&mut transport, &mut buffer, sent + READING_TIMEOUT)?;
+        let mut signs = Signs::default();
+        let (text, timed_out) = read_reply(
+            &mut transport,
+            &mut buffer,
+            sent + READING_TIMEOUT,
+            |so_far| signs.look(COMMAND, so_far, start),
+        )?;
         longest = longest.max(sent.elapsed());
         let at = start.elapsed().as_secs_f64();
         rec.record(&Exchange {
@@ -122,25 +131,42 @@ fn voltage(transport: SerialTransport, path: &Path, duration: Duration) -> Resul
             timed_out,
             late: None,
         })?;
-        rec.comment(&format!("at {at:.3} s"))?;
 
-        let whole = std::mem::take(&mut unfinished) + &text;
         if timed_out {
+            rec.comment(&format!("at {at:.3} s"))?;
             timeouts += 1;
             println!("{at:7.2} s  no complete reply: `{}`", escape(&text));
-            unfinished = whole;
+            // Nothing may be sent before the adapter is done with this command, or each
+            // later reply would be taken for the one to the next request.
+            let (rest, unfinished) =
+                read_reply(&mut transport, &mut buffer, late_deadline(), |so_far| {
+                    signs.look(COMMAND, &format!("{text}{so_far}"), start)
+                })?;
+            let whole = text + &rest;
+            if unfinished {
+                if !rest.is_empty() {
+                    rec.comment(&format!("discarded: {}", escape(&rest)))?;
+                }
+                lost = !resync(
+                    &mut transport,
+                    &mut buffer,
+                    &mut rec,
+                    &mut signs,
+                    whole,
+                    start,
+                )?;
+            } else {
+                // Not a reading: when it was measured is uncertain.
+                rec.record_late(&rest)?;
+            }
+            resets += u32::from(signs.reset);
+            echoes += u32::from(signs.echo);
             continue;
         }
-        if whole.contains("LV RESET") {
-            resets += 1;
-            println!("{at:7.2} s  LV RESET: `{}`", escape(&whole));
-        }
-        if whole.trim_start().starts_with(COMMAND) {
-            echoes += 1;
-            if echoes == 1 {
-                println!("{at:7.2} s  echo is on: `{}`", escape(&whole));
-            }
-        }
+        resets += u32::from(signs.reset);
+        echoes += u32::from(signs.echo);
+        rec.comment(&format!("at {at:.3} s"))?;
+        let whole = text;
         match volts(&Response::parse(COMMAND, &whole)) {
             // The adapter sometimes says this for no known reason.
             Some(0.0) => zeros += 1,
@@ -170,22 +196,115 @@ fn voltage(transport: SerialTransport, path: &Path, duration: Duration) -> Resul
     println!("longest wait:    {} ms", longest.as_millis());
     println!("LV RESET:        {resets}");
     println!("echo on again:   {}", if echoes > 0 { "yes" } else { "no" });
-    if resets == 0 && echoes == 0 {
+    if lost {
+        println!("The adapter stopped answering, so the check ended early.");
+    }
+    if resets == 0 && echoes == 0 && lost {
+        println!("It may have restarted without saying so: this result is inconclusive.");
+    } else if resets == 0 && echoes == 0 {
         println!("The adapter didn't restart, so this says nothing about echo after a reset.");
     }
     Ok(())
 }
 
-/// Everything up to the next `>`, or what arrived before `deadline` and `true`.
+fn late_deadline() -> Instant {
+    Instant::now() + LATE_WAIT
+}
+
+/// Signs that the adapter restarted, in what has arrived since one command was sent.
+#[derive(Default)]
+struct Signs {
+    reset: bool,
+    echo: bool,
+}
+
+impl Signs {
+    /// Look at `text`, which starts where the reply to `command` does. Shows each sign the
+    /// first time, with the time since `start`, so call it as soon as `text` arrives.
+    fn look(&mut self, command: &str, text: &str, start: Instant) {
+        let at = start.elapsed().as_secs_f64();
+        if !self.reset && text.contains("LV RESET") {
+            self.reset = true;
+            println!("{at:7.2} s  LV RESET: `{}`", escape(text));
+        }
+        if !self.echo && text.trim_start().starts_with(command) {
+            self.echo = true;
+            println!("{at:7.2} s  echo is on: `{}`", escape(text));
+        }
+    }
+}
+
+/// For a reply that never came: interrupt the adapter, then send a command whose answer
+/// can't be taken for a voltage and wait for it. `false` if that goes unanswered too.
+/// `unfinished` is what arrived of the reply: a message can continue after the interrupt.
+fn resync(
+    transport: &mut SerialTransport,
+    buffer: &mut Vec<u8>,
+    rec: &mut Recorder,
+    signs: &mut Signs,
+    mut unfinished: String,
+    start: Instant,
+) -> Result<bool> {
+    const PROBE: &str = "ATI";
+    // A space stops a command in progress, and an idle adapter ignores it.
+    transport.write_all(b" ")?;
+    let (text, timed_out) = read_reply(transport, buffer, late_deadline(), |so_far| {
+        signs.look("ATRV", &format!("{unfinished}{so_far}"), start)
+    })?;
+    unfinished.push_str(&text);
+    if !timed_out {
+        unfinished.clear();
+    }
+    if !text.is_empty() {
+        rec.comment(&format!("discarded: {}", escape(&text)))?;
+    }
+
+    transport.write_all(format!("{PROBE}\r").as_bytes())?;
+    let deadline = late_deadline();
+    loop {
+        let (text, timed_out) = read_reply(transport, buffer, deadline, |so_far| {
+            // The probe's echo starts its own reply; a message may have started before it.
+            signs.look(PROBE, so_far, start);
+            signs.look("ATRV", &format!("{unfinished}{so_far}"), start);
+        })?;
+        unfinished.push_str(&text);
+        if !timed_out {
+            unfinished.clear();
+        }
+        if !timed_out && text.contains("ELM327") {
+            rec.record(&Exchange {
+                command: PROBE.into(),
+                response: text,
+                timed_out,
+                late: None,
+            })?;
+            return Ok(true);
+        }
+        if !text.is_empty() {
+            rec.comment(&format!("discarded: {}", escape(&text)))?;
+        }
+        if timed_out {
+            return Ok(false);
+        }
+    }
+}
+
+/// Everything up to the next `>`, or what arrived before `deadline` and `true`. `arriving`
+/// is shown the reply so far after every read, so it sees text as soon as it is there.
 fn read_reply(
     transport: &mut SerialTransport,
     buffer: &mut Vec<u8>,
     deadline: Instant,
+    mut arriving: impl FnMut(&str),
 ) -> Result<(String, bool)> {
     let mut chunk = [0; 256];
     loop {
         buffer.retain(|&b| b != 0);
-        if let Some(prompt) = buffer.iter().position(|&b| b == b'>') {
+        let prompt = buffer.iter().position(|&b| b == b'>');
+        arriving(&String::from_utf8_lossy(
+            &buffer[..prompt.unwrap_or(buffer.len())],
+        ));
+        if let Some(prompt) = prompt {
             let text = String::from_utf8_lossy(&buffer[..prompt]).into_owned();
             buffer.drain(..=prompt);
             return Ok((text, false));

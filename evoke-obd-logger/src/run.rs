@@ -26,7 +26,6 @@ impl Now {
 }
 
 /// One run of the program, which can span several polling sessions.
-#[derive(Debug, Clone)]
 pub struct Run {
     pub started: Now,
     /// Differs each time the computer starts. Only known on Linux.
@@ -35,8 +34,9 @@ pub struct Run {
     /// of one boot even if the wall clock was wrong. Only known on Linux.
     pub uptime_ms: Option<u64>,
     pub settings: Settings,
-    /// Called whenever a file is created, since the time may be set during a run.
-    pub clock_status: fn() -> ClockStatus,
+    /// Returns the status and when that was. Called whenever a file is created, since the time
+    /// may be set during a run.
+    pub check_clock: Box<dyn Fn() -> (ClockStatus, Now) + Send>,
 }
 
 impl Run {
@@ -47,7 +47,11 @@ impl Run {
             boot_id: read("/proc/sys/kernel/random/boot_id").map(|id| id.trim().to_string()),
             uptime_ms: read("/proc/uptime").and_then(|text| parse_uptime(&text)),
             settings,
-            clock_status,
+            // In this order, so that a clock that was set is never paired with a time from before.
+            check_clock: Box::new(|| {
+                let status = clock_status();
+                (status, Now::read())
+            }),
         }
     }
 }

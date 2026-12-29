@@ -26,7 +26,8 @@ pub enum Record {
         version: &'static str,
         /// Files count up in the order they were created, whatever the wall clock said.
         number: u32,
-        /// `None` if the car didn't say. A file never holds two different VINs.
+        /// `None` if the car didn't say. A file never holds two different VINs, and all samples
+        /// in a file with a VIN are from sessions in which the car gave that VIN.
         vin: Option<String>,
         adapter: Adapter,
         boot_id: Option<String>,
@@ -34,8 +35,7 @@ pub enum Record {
         run_started: String,
         /// Time since boot at `t_ms` 0.
         uptime_ms: Option<u64>,
-        /// As of this line.
-        clock: ClockStatus,
+        clock: ClockCheck,
         settings: Settings,
     },
     SessionStart {
@@ -90,7 +90,8 @@ pub enum Record {
     ClockChange {
         change_ms: i64,
     },
-    /// This many records from before the file was created were not kept.
+    /// This many records were not kept while it wasn't clear which file they belong in. They
+    /// came before the ones that follow.
     Dropped {
         count: u64,
     },
@@ -109,6 +110,17 @@ impl From<AdapterInfo> for Adapter {
             stn_id: info.stn_id,
         }
     }
+}
+
+/// What was known about the wall clock, and when. That can be later than the header's own
+/// `t_ms` and `at`. If the clock was set in between, `checked_at` has moved further from `at`
+/// than `checked_ms` has from `t_ms`, and the status only applies to the time after that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClockCheck {
+    pub checked_ms: u64,
+    pub checked_at: String,
+    #[serde(flatten)]
+    pub status: ClockStatus,
 }
 
 /// Hints on whether the wall clock can be trusted. If neither is true, it probably shows a time

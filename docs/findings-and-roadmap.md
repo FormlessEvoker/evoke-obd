@@ -515,7 +515,9 @@ parked.
 - One record per line. `evoke-obd-logger/src/record.rs` defines them.
 - The first line is a header: VIN, tool and format version, adapter, boot ID, start time and
   settings. If the VIN couldn't be read, the header says so and the car is logged anyway.
-- **A file never holds two VINs.** Another VIN starts a new file.
+- **A file never holds two VINs.** Another VIN starts a new file. So does a session in which
+  the VIN couldn't be read, once it has a sample, if the current file has a VIN: it may be
+  another car. If it was the same one after all, its drive is spread over several files.
 - Every line has the monotonic time since the run started, the wall-clock time and the number
   of its polling session. Signal lengths are learned per session, so splitting combined
   replies needs that number.
@@ -528,8 +530,9 @@ parked.
   called `counter` in the log folder, so logs can be deleted once copied. If it is lost, the
   highest number among the logs is used.
 - The header says whether the Pi has a working hardware clock and whether its time was set
-  from the network. If neither, don't trust the dates, unless a clock change follows: that
-  corrects the whole run.
+  from the network, with both times of that check, since the clock can be set between a
+  record and the check. If neither, don't trust the dates, unless a clock change follows:
+  that corrects the whole run.
 - Logs identify the car. `deidentify` only handles transcripts, so don't share them.
 - Append whole lines and force them to the card (`fsync`) every few seconds. Linux can
   otherwise hold writes in memory for a while, so a power cut would lose more than the

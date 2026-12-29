@@ -18,7 +18,7 @@ use evoke_obd::poll::Event;
 use jiff::Timestamp;
 
 use crate::number::{EXTENSION, sync_dir, take_next};
-use crate::record::{Adapter, FORMAT, Line, Record};
+use crate::record::{Adapter, ClockCheck, FORMAT, Line, Record};
 use crate::run::{Now, Run};
 
 /// How much a power cut can cost, plus the time the disk takes.
@@ -96,8 +96,9 @@ impl Log {
     pub fn end_session(&mut self, error: Option<String>, now: Now) -> io::Result<()> {
         self.add(&Record::SessionEnd { error }, now)?;
         self.session = None;
-        // It may have ended before the car said which one it is.
-        self.write_pending()
+        // It may have ended before it was clear which file it belongs in. Then it has no
+        // samples, except perhaps the reply with the VIN.
+        self.write_pending(now)
     }
 
     /// Note something that went wrong outside a session.
@@ -116,16 +117,19 @@ impl Log {
             Event::Vehicle { vin } => session.vehicle = Some(vin.clone()),
             _ => {}
         }
-        let (Some(vin), true) = (&session.vehicle, session.has_sample || self.file.is_some())
-        else {
+        let Some(vin) = &session.vehicle else {
             return Ok(());
         };
-        let other_car = |f: &OpenFile| vin.is_some() && *vin != f.vin;
-        if self.file.as_ref().is_none_or(other_car) {
+        // A car that didn't give its VIN may be another one, so it doesn't get into the file of
+        // a car that did.
+        if self.file.as_ref().is_none_or(|f| f.vin != *vin) {
+            if !session.has_sample {
+                return Ok(());
+            }
             let (vin, adapter) = (vin.clone(), session.adapter.clone());
             self.create_file(vin, adapter, now)?;
         }
-        self.write_pending()
+        self.write_pending(now)
     }
 
     /// Force what was written to the disk if that is due. Call this often, also when there
@@ -230,8 +234,9 @@ impl Log {
     fn add_line(&mut self, record: &Record, now: Now) -> io::Result<()> {
         let line = self.line(record, now)?;
         // At the start of a session it isn't known yet whether this is still the same car.
-        let undecided = self.session.as_ref().is_some_and(|s| s.vehicle.is_none());
-        if let Some(file) = self.file.as_mut().filter(|_| !undecided) {
+        let session = self.session.as_ref();
+        let belongs = |f: &OpenFile| session.is_none_or(|s| s.vehicle.as_ref() == Some(&f.vin));
+        if let Some(file) = self.file.as_mut().filter(|f| belongs(f)) {
             return file.append(&line);
         }
         if self.pending.len() == MAX_PENDING {
@@ -242,12 +247,17 @@ impl Log {
         Ok(())
     }
 
-    /// Move the pending lines to the file, if there is one.
-    fn write_pending(&mut self) -> io::Result<()> {
+    /// Move the pending lines to the file, if there is one, after a note if some were dropped.
+    fn write_pending(&mut self, now: Now) -> io::Result<()> {
         if self.file.is_none() || self.pending.is_empty() {
             return Ok(());
         }
-        let lines: String = self.pending.drain(..).collect();
+        let mut lines = String::new();
+        if self.dropped > 0 {
+            let count = std::mem::take(&mut self.dropped);
+            lines = self.line(&Record::Dropped { count }, now)?;
+        }
+        lines.extend(self.pending.drain(..));
         self.file.as_mut().expect("checked above").append(&lines)
     }
 
@@ -258,6 +268,8 @@ impl Log {
         }
         fs::create_dir_all(&self.dir)?;
         let number = take_next(&self.dir)?;
+        // `now` can be much earlier if the disk is slow, and the clock may have been set since.
+        let (status, checked) = (self.run.check_clock)();
         let header = Record::Header {
             format: FORMAT,
             version: env!("CARGO_PKG_VERSION"),
@@ -267,14 +279,14 @@ impl Log {
             boot_id: self.run.boot_id.clone(),
             run_started: utc(self.run.started.wall),
             uptime_ms: self.run.uptime_ms,
-            clock: (self.run.clock_status)(),
+            clock: ClockCheck {
+                checked_ms: self.ms(checked.monotonic),
+                checked_at: utc(checked.wall),
+                status,
+            },
             settings: self.run.settings.clone(),
         };
-        let mut start = self.line(&header, now)?;
-        if self.dropped > 0 {
-            let count = std::mem::take(&mut self.dropped);
-            start += &self.line(&Record::Dropped { count }, now)?;
-        }
+        let start = self.line(&header, now)?;
 
         let path = self.dir.join(self.file_name(number, now.wall));
         let file = OpenOptions::new()
@@ -289,7 +301,7 @@ impl Log {
             dirty: false,
         });
         file.append(&start)?;
-        self.write_pending()?;
+        self.write_pending(now)?;
         if let Some(file) = &mut self.file {
             file.sync(now.monotonic)?;
         }

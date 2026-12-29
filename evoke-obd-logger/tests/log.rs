@@ -62,17 +62,22 @@ impl Clock for &Time {
 }
 
 fn new_log(dir: &Path, time: &Time) -> Log {
-    let run = Run {
+    let status = ClockStatus {
+        hardware: Some(false),
+        network: Some(true),
+    };
+    let checked = time.now();
+    Log::new(dir, new_run(time, move || (status, checked)))
+}
+
+fn new_run(time: &Time, check_clock: impl Fn() -> (ClockStatus, Now) + Send + 'static) -> Run {
+    Run {
         started: time.start,
         boot_id: Some("3f9a1c22-0000-0000-0000-000000000000".into()),
         uptime_ms: Some(21_000),
         settings: (&PollConfig::default()).into(),
-        clock_status: || ClockStatus {
-            hardware: Some(false),
-            network: Some(true),
-        },
-    };
-    Log::new(dir, run)
+        check_clock: Box::new(check_clock),
+    }
 }
 
 fn adapter() -> Adapter {
@@ -170,7 +175,10 @@ fn logs_a_polling_session() {
     assert_eq!(header["run_started"], "2026-01-02T03:04:05.000Z");
     assert_eq!(header["number"], 1);
     assert_eq!(header["uptime_ms"], 21_000);
-    let clock = serde_json::json!({"hardware": false, "network": true});
+    let clock = serde_json::json!({
+        "checked_ms": 0, "checked_at": "2026-01-02T03:04:05.000Z",
+        "hardware": false, "network": true,
+    });
     assert_eq!(header["clock"], clock);
     assert_eq!(header["settings"]["slow_interval_s"], 5.0);
     let start = ["header", "session_start", "sample", "vehicle", "sample"];
@@ -236,8 +244,8 @@ fn a_car_without_a_vin_is_logged() {
 fn a_file_never_holds_two_vins() {
     let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
     let mut log = new_log(dir.path(), &time);
-    // The same car, then once without an answer, then another one.
-    for vin in [Some(VIN), Some(VIN), None, Some(OTHER_VIN)] {
+    // The same car twice, then another one.
+    for vin in [Some(VIN), Some(VIN), Some(OTHER_VIN)] {
         short_session(&mut log, &time, vin);
     }
     let files = files(dir.path());
@@ -247,7 +255,7 @@ fn a_file_never_holds_two_vins() {
         "000002_20260102T030405Z_3f9a1c.ldjson",
     ];
     assert_eq!(names, expected);
-    for ((_, lines), (vin, sessions)) in files.iter().zip([(VIN, 1..=3), (OTHER_VIN, 4..=4)]) {
+    for ((_, lines), (vin, sessions)) in files.iter().zip([(VIN, 1..=2), (OTHER_VIN, 3..=3)]) {
         assert_eq!(lines[0]["vin"], vin);
         let inside = |l: &Value| sessions.contains(&l["session"].as_u64().unwrap());
         assert!(lines.iter().all(inside), "{lines:?}");
@@ -265,6 +273,99 @@ fn a_vin_that_is_read_later_starts_a_new_file() {
     assert_eq!(files.len(), 2);
     assert!(files[0].1[0]["vin"].is_null());
     assert_eq!(files[1].1[0]["vin"], VIN);
+}
+
+#[test]
+fn an_unknown_car_gets_its_own_file_after_a_known_one() {
+    let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
+    let mut log = new_log(dir.path(), &time);
+    let vins = [
+        Some(VIN),
+        None,
+        None,
+        Some(OTHER_VIN),
+        None,
+        Some(OTHER_VIN),
+    ];
+    for vin in vins {
+        short_session(&mut log, &time, vin);
+    }
+    let files = files(dir.path());
+    let found: Vec<_> = files
+        .iter()
+        .map(|(_, lines)| {
+            let start = |l: &&Value| l["type"] == "session_start";
+            let sessions = lines.iter().filter(start);
+            let sessions: Vec<_> = sessions.map(|l| l["session"].as_u64().unwrap()).collect();
+            // Nothing of a session ends up in another file.
+            assert_eq!(lines.len(), 1 + 4 * sessions.len());
+            (lines[0]["vin"].as_str(), sessions)
+        })
+        .collect();
+    let expected = [
+        (Some(VIN), vec![1]),
+        (None, vec![2, 3]),
+        (Some(OTHER_VIN), vec![4]),
+        (None, vec![5]),
+        (Some(OTHER_VIN), vec![6]),
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn an_unknown_car_without_samples_starts_no_file() {
+    let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
+    let mut log = new_log(dir.path(), &time);
+    short_session(&mut log, &time, Some(VIN));
+    log.start_session(adapter(), time.now()).unwrap();
+    log.event(&vehicle(None), time.now()).unwrap();
+    let timeout = Event::Timeout {
+        request: ReadRequest::item(Service::LiveData, 0x0C),
+        sent: time.now().monotonic,
+        partial: String::new(),
+    };
+    // Two more than are kept, with the first two of the session.
+    for _ in 0..200 {
+        log.event(&timeout, time.now()).unwrap();
+    }
+    assert_eq!(files(dir.path())[0].1.len(), 5, "undecided until the end");
+    log.end_session(Some("lost".into()), time.now()).unwrap();
+
+    let files = files(dir.path());
+    assert_eq!(files.len(), 1);
+    let lines = &files[0].1;
+    assert_eq!(types(&lines[5..7]), ["dropped", "timeout"]);
+    assert_eq!(lines[5]["count"], 3);
+    assert_eq!(types(lines).last(), Some(&"session_end"));
+}
+
+#[test]
+fn the_clock_status_has_the_time_it_was_checked() {
+    let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
+    // The disk was slow, and the clock was set before the file was created.
+    let noted = time.now();
+    time.pass(30);
+    time.wall_error.set(SignedDuration::from_hours(1));
+    let checked = time.now();
+    let status = ClockStatus {
+        hardware: Some(false),
+        network: Some(true),
+    };
+    let mut log = Log::new(dir.path(), new_run(&time, move || (status, checked)));
+    log.start_session(adapter(), noted).unwrap();
+    log.event(&vehicle(None), noted).unwrap();
+    log.event(&sample(&time), noted).unwrap();
+    log.finish(checked).unwrap();
+
+    let (_, lines) = &files(dir.path())[0];
+    let header = &lines[0];
+    assert_eq!(header["t_ms"], 0);
+    assert_eq!(header["at"], "2026-01-02T03:04:05.000Z");
+    let clock = serde_json::json!({
+        "checked_ms": 30_000, "checked_at": "2026-01-02T04:04:35.000Z",
+        "hardware": false, "network": true,
+    });
+    assert_eq!(header["clock"], clock);
 }
 
 #[test]

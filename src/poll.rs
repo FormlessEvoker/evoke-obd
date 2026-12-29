@@ -677,10 +677,12 @@ fn answers(request: &[u8], payload: &[u8], lengths: &BTreeMap<u8, usize>) -> boo
                 && data.len().is_multiple_of(9)
                 && data.chunks(9).all(|result| result[0] == id)
         }
-        // One VIN. ECUs without one may send zeros or other filler instead.
-        (0x09, &[VIN]) => data
-            .strip_prefix(&[VIN, 1])
-            .is_some_and(|vin| vin.len() == 17 && vin.iter().all(u8::is_ascii_alphanumeric)),
+        // One VIN. ECUs without one may send zeros, as bytes or as text, or other filler.
+        (0x09, &[VIN]) => data.strip_prefix(&[VIN, 1]).is_some_and(|vin| {
+            vin.len() == 17
+                && vin.iter().all(u8::is_ascii_alphanumeric)
+                && vin.iter().any(|&c| c != b'0')
+        }),
         _ => false,
     }
 }
@@ -807,6 +809,12 @@ mod tests {
                 ReadRequest::item(Service::VehicleInfo, VIN),
                 "7E8 10 14 49 02 01 54 45 53\r7E8 21 54 43 41 52 30 30 30\r7E8 22 30 30 30 30 30 30 31",
                 "7E8 10 14 49 02 01 00 00 00\r7E8 21 00 00 00 00 00 00 00\r7E8 22 00 00 00 00 00 00 00",
+            ),
+            // Mostly zeros is fine, only zeros isn't.
+            (
+                ReadRequest::item(Service::VehicleInfo, VIN),
+                "7E8 10 14 49 02 01 30 30 30\r7E8 21 30 30 30 30 30 30 30\r7E8 22 30 30 30 30 30 30 31",
+                "7E8 10 14 49 02 01 30 30 30\r7E8 21 30 30 30 30 30 30 30\r7E8 22 30 30 30 30 30 30 30",
             ),
         ] {
             assert!(check(&request, good).is_ok(), "{good}");

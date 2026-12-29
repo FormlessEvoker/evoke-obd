@@ -23,7 +23,7 @@ ELM327/STN adapter. Implemented so far:
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`,
   `deidentify`.
 - `evoke-obd-logger`, a second crate in the same workspace: the record format and the file
-  writer (section 6). It has no program to run yet.
+  writer, and the program that keeps sessions going (section 6).
 - CI on pull requests and `main`, for both crates: formatting, clippy, tests and a build for a 64-bit
   Raspberry Pi. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
   fake one, names the vehicle or date, or has anything else `deidentify` would replace.
@@ -486,10 +486,17 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
      codes, for the rest of the session.
    - The odometer is read only once, at the start.
 4. Storage in `evoke-obd-logger`, as described under "Log files" below. **Implemented**
-   (`evoke-obd-logger/src/log.rs`), tested against a simulated car, but nothing runs it yet.
-   Still to do: the program around it, which starts a new session on a newly opened port
-   when one ends and writes files on a separate thread so that a slow SD card can't delay
-   polling, and the settings file (see "Settings"). One session can span an engine restart (finding 41), so engine
+   (`evoke-obd-logger/src/log.rs`), with the program around it, tested against a simulated
+   car but not yet on a real one or on the Pi.
+   - When a session ends, it waits, opens the port again and starts a new one. The wait
+     doubles from 2 s to 10 s, and starts over once a session got as far as polling.
+   - Files are written on a separate thread, so that a slow SD card can't delay polling. If
+     writing fails, or falls 1000 records behind, the program exits with an error.
+   - Asked to stop (SIGTERM or Ctrl-C), it ends the session, which can take until its setup
+     is done, and forces the log to the card.
+
+   Still to do: the settings file (see "Settings"). Until then the port and log folder are
+   command-line options. One session can span an engine restart (finding 41), so engine
    runs have to be told apart from the data, e.g. by the run-time counter.
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
    the development machine and copy the binary over, since compiling on a Pi 3B is slow.

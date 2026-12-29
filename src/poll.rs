@@ -157,6 +157,7 @@ pub trait Clock {
     fn sleep(&self, duration: Duration);
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {

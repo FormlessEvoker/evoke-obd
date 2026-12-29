@@ -1,7 +1,7 @@
 # Findings and roadmap
 
-Status as of 2026-12-28, after the first runs of adaptive capture (format 5) on both
-vehicles. What to record next is listed in section 12.
+Status as of 2026-12-29, after the first polling sessions on a real car (the first
+vehicle). What to record next is listed in section 12.
 
 ## 1. Where the project stands
 
@@ -18,6 +18,8 @@ ELM327/STN adapter. Implemented so far:
 - `capture`: labelled, read-only capture runs of everything a car offers (section 4).
 - `deidentify`: writes a copy of a transcript without the VIN, calibration IDs and other
   identifying data (section 4).
+- `examples/poll.rs`: checks the adapter's voltage while cranking and runs polling
+  sessions on a car.
 - CLI: `ports`, `raw` (interactive, `--record`, `--replay`), `info`, `capture`,
   `deidentify`.
 - CI on pull requests and `main`: formatting, clippy, tests and a build for a 64-bit
@@ -249,6 +251,35 @@ partway, probably because the ignition was not fully on. De-identified fixtures,
     engine ECU reported 11.6 V and 14.1 V (`0142`). Later runs were normal. The cause is
     unknown.
 
+### First polling on a real car
+
+On 2026-12-29 `examples/poll.rs` ran on the first vehicle, parked: one cranking check and
+three runs of polling sessions.
+
+39. **The adapter rode through cranking.** Asked for its voltage about every 16 ms, it went
+    down to 7.1 V without restarting, timing out or reading `0.0V`. Whether echo comes back
+    on after a restart is therefore still unknown.
+40. **Polling holds up while parked.** In a run of 10 minutes: 1548 samples, about 2.7 per
+    second as scheduled, and no rejected replies, timeouts, late replies or split requests.
+    The time per sample was 51 ms at the median and 111 ms at most. Setup took 15.7 s,
+    close to the calculated 15 s. Revving did not disturb it.
+41. **A session can outlast an engine restart.** After two short stops with the ignition
+    off, of a few seconds and about 12 s, replies resumed after 3 and 5 `NO DATA`, within
+    the same session. The run-time counter (`011F`) started over after each restart. One
+    session is therefore not necessarily one engine run.
+42. **A new session recovers from a longer stop.** With the ignition off for about 80 s, the
+    session ended 32 s after its first `NO DATA`, at the 10th failure. New sessions failed
+    until the ignition was on again, then one set up in 15.6 s. For about 45 s after the
+    ignition went off only 7E9 answered, then nothing did (`UNABLE TO CONNECT`). The key
+    was taken out during this stop.
+43. **Turning the ignition on once did not wake 7E8.** After sessions with the key off, in
+    which only 7E9 answered, turning to on brought no connection until the key was taken
+    out and put back. This was seen once, as the driver reported it; the transcript doesn't
+    show key positions. A restart within seconds, with the key left in, worked.
+
+The cylinder 4 misfire is still there: about 300 counts in the driving cycle of the
+10-minute run.
+
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
@@ -427,13 +458,14 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    Requests built from the masks are of a type that can only express reads, so mode `04`
    can't be produced.
 3. Polling session, in the library. **Implemented** (`src/poll.rs`), tested against a
-   simulated car that answers from the fixtures, but **not yet on a real one**.
+   simulated car that answers from the fixtures, and tried on a real one while parked
+   (findings 40 to 43), but not yet while driving or on the Pi.
    - Headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10). Addressing is
      restored on exit, also after an error.
    - It starts by reading the masks and each live signal alone, to learn its length
      (finding 32). Those replies are reported like all others, so that combined ones can be
-     split later. By calculation this takes about 15 s on the first vehicle, including the
-     protocol search.
+     split later. This takes about 16 s on the first vehicle, including the protocol search
+     (finding 40), so a drive that starts right away has no samples at first.
    - Then up to six signals per request (finding 23), at the intervals below. A combined
      request that fails twice without ever having worked is split into single ones.
    - The freeze frame is read once, in the gaps of the schedule.
@@ -450,7 +482,8 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
      codes, for the rest of the session.
    - The odometer is read only once, at the start.
 4. Storage in `evoke-obd-logger`, as described under "Log files" below, and its settings
-   file (see "Settings").
+   file (see "Settings"). One session can span an engine restart (finding 41), so engine
+   runs have to be told apart from the data, e.g. by the run-time counter.
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
    the development machine and copy the binary over, since compiling on a Pi 3B is slow.
 6. Automatic start and status light (below).
@@ -651,11 +684,13 @@ power would widen the window after a drive. The server's design is open until on
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
 - How combined requests and request times hold up on the Pi, while driving and on other
   cars.
-- Whether polling holds up on a real car: the start-up time, combined replies while driving,
-  and recovery after the ignition is turned off and on.
+- Whether polling holds up while driving. Parked it does (findings 40 to 42).
 - Whether echo is on again after a real `LV RESET`. The poller relies on it to notice a
   restart whose message was never read. If it isn't, the session ends only after 10 failed
-  requests.
+  requests. `examples/poll.rs` can show it, but the adapter didn't restart while cranking
+  (finding 39).
+- Whether the first vehicle's 7E8 reliably answers when the ignition is turned on after a
+  long stop with the key left in (finding 43).
 - How often the ECU updates its mode 06 misfire counts, which limits how closely misfires
   can be tied to driving conditions.
 - ~~Whether ECU roles (engine vs. transmission) can be identified from CAN IDs and PID

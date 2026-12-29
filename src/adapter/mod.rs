@@ -18,6 +18,12 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INIT_RESET: &str = "ATZ";
 pub const INIT_SETTINGS: [&str; 4] = ["ATE0", "ATL0", "ATS1", "ATH0"];
 
+/// Address only the engine ECU (7E0) and receive only its replies (7E8).
+pub(crate) const ADDRESS_ENGINE: [&str; 2] = ["ATSH 7E0", "ATCRA 7E8"];
+/// Undo [`ADDRESS_ENGINE`]: ATAR drops the receive filter; ATSH 7DF restores the
+/// functional address.
+pub(crate) const RESTORE_ADDRESSING: [&str; 2] = ["ATAR", "ATSH 7DF"];
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error("I/O error: {0}")]
@@ -92,8 +98,11 @@ pub struct Elm<T: Transport> {
     recorder: Option<Recorder>,
     /// Bytes received after the last prompt that was consumed.
     rx: Vec<u8>,
-    /// We gave up partway through a reply, so the text up to the next prompt is its end.
-    mid_reply: bool,
+    /// What had arrived of a reply when we gave up on it. Until the next prompt, any
+    /// further text is the rest of that reply.
+    unfinished: String,
+    /// See [`Elm::take_restarted`].
+    restarted: bool,
     /// Commands sent whose replies haven't been accounted for. Empty when in step.
     unanswered: Vec<sync::Unanswered>,
     late_reply: Option<LateReply>,
@@ -106,7 +115,8 @@ impl<T: Transport> Elm<T> {
             timeout: DEFAULT_TIMEOUT,
             recorder: None,
             rx: Vec::new(),
-            mid_reply: false,
+            unfinished: String::new(),
+            restarted: false,
             unanswered: Vec::new(),
             late_reply: None,
         }
@@ -151,12 +161,10 @@ impl<T: Transport> Elm<T> {
         if command.is_empty() || command.contains(char::is_control) {
             return Err(CommandError::InvalidCommand(command.to_string()));
         }
-        if !self.unanswered.is_empty() {
-            self.resync()?;
-        }
+        self.recover()?;
         self.transport.clear_input()?;
         self.rx.clear();
-        self.mid_reply = false;
+        self.unfinished.clear();
 
         let sent = self.write_command(command)?;
         match self.read_reply(sent + self.timeout)? {
@@ -184,6 +192,17 @@ impl<T: Transport> Elm<T> {
                 })
             }
         }
+    }
+
+    /// Get back in step with the adapter if an earlier command timed out or failed.
+    ///
+    /// [`Elm::exchange`] does this itself. Calling it first separates the time it takes
+    /// from the next command.
+    pub fn recover(&mut self) -> Result<(), CommandError> {
+        if self.unanswered.is_empty() {
+            return Ok(());
+        }
+        self.resync()
     }
 
     /// Write `command` and note it as unanswered, even if the write fails: the adapter
@@ -215,12 +234,14 @@ impl<T: Transport> Elm<T> {
                     first_data.get_or_insert(now);
                 }
                 let text = String::from_utf8_lossy(&self.rx[..prompt]).into_owned();
+                self.note_restart(&text);
                 self.rx.drain(..=prompt);
+                let continued = !std::mem::take(&mut self.unfinished).is_empty();
                 return Ok(Received::Prompt {
                     text,
                     first_data,
                     at: now,
-                    continued: std::mem::take(&mut self.mid_reply),
+                    continued,
                 });
             }
             if !self.rx.is_empty() {
@@ -228,8 +249,9 @@ impl<T: Transport> Elm<T> {
             }
             if now >= deadline {
                 let partial = String::from_utf8_lossy(&self.rx).into_owned();
-                self.mid_reply |= !self.rx.is_empty();
+                self.note_restart(&partial);
                 self.rx.clear();
+                self.unfinished += &partial;
                 return Ok(Received::Partial(partial));
             }
             let n = self.transport.read(&mut chunk)?;
@@ -238,6 +260,29 @@ impl<T: Transport> Elm<T> {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    /// Look for signs of a restart in `text`, which continues `unfinished`, and in
+    /// everything received after it, since that may be cleared without being read.
+    fn note_restart(&mut self, text: &str) {
+        let reply = format!("{}{text}", self.unfinished);
+        let reply = reply.trim_start();
+        let received = format!("{}{}", self.unfinished, String::from_utf8_lossy(&self.rx));
+        self.restarted |= received.contains("LV RESET")
+            || self
+                .unanswered
+                .iter()
+                .any(|u| reply.starts_with(&u.command));
+    }
+
+    /// Whether any text read since the last call shows that the adapter restarted, which
+    /// undoes everything set up on it: a low-voltage reset, or the echo of a command. This
+    /// includes late, partial and discarded text.
+    ///
+    /// Only meaningful while echo is off. [`Elm::init`] itself causes it, so call this once
+    /// afterwards.
+    pub(crate) fn take_restarted(&mut self) -> bool {
+        std::mem::take(&mut self.restarted)
     }
 
     fn record(&mut self, command: &str, response: &str, timed_out: bool) -> io::Result<()> {
@@ -269,7 +314,7 @@ impl<T: Transport> Elm<T> {
     }
 
     /// Send a command that must answer `OK`.
-    fn expect_ok(&mut self, command: &str) -> Result<(), CommandError> {
+    pub(crate) fn expect_ok(&mut self, command: &str) -> Result<(), CommandError> {
         match self.command(command)? {
             Response::Ok => Ok(()),
             response => Err(CommandError::Unexpected {
@@ -326,6 +371,17 @@ impl<T: Transport> Elm<T> {
     /// Current protocol description (`ATDP`), e.g. `AUTO` or `ISO 15765-4 (CAN 11/500)`.
     pub fn protocol(&mut self) -> Result<String, CommandError> {
         self.text_line("ATDP")
+    }
+
+    /// Best effort after an error: send every command of [`RESTORE_ADDRESSING`] and ignore
+    /// the results, so the original error is the one reported. A recorder failure doesn't
+    /// stop this: `send_raw` records only after the adapter has answered, so the command
+    /// has still been applied.
+    pub(crate) fn restore_addressing_after_error(&mut self) {
+        let _ = self.annotate("restoring adapter state after the error");
+        for command in RESTORE_ADDRESSING {
+            let _ = self.command(command);
+        }
     }
 
     pub fn into_transport(self) -> T {

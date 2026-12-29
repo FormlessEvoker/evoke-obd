@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
-use crate::capture::{Ignition, NO_ECU, NO_FREEZE_FRAME, ODOMETER, SECTIONS};
+use crate::capture::{Ignition, NO_ECU, NO_FREEZE_FRAME, SECTIONS};
+use crate::support::ODOMETER;
 use crate::transcript::{self, escape, unescape};
 
 /// The VIN that replaces every real one.

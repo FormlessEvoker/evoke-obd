@@ -1,4 +1,3 @@
-use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::time::Duration;
 
@@ -7,108 +6,10 @@ use evoke_obd::capture::{self, Event, Summary};
 use evoke_obd::deidentify::deidentify;
 use evoke_obd::support::Service;
 use evoke_obd::transcript::{self, Recorder};
-use evoke_obd::transport::{ReplayTransport, Transport};
+use evoke_obd::transport::ReplayTransport;
 
-/// A car and adapter that answer in any order with what real ones did, and `NO DATA` to
-/// requests that weren't recorded.
-struct Car {
-    replies: HashMap<String, String>,
-    /// Commands that get no answer, each the given number of times.
-    silent: HashMap<&'static str, usize>,
-    /// The link drops for a moment as this is sent, after the adapter received it.
-    drops_on: Option<&'static str>,
-    sent: Vec<String>,
-    line: Vec<u8>,
-    output: VecDeque<u8>,
-    busy: bool,
-    only_engine: bool,
-}
-
-impl Car {
-    fn new(fixtures: &[&str]) -> Self {
-        let mut replies = HashMap::new();
-        for name in fixtures {
-            let dir = env!("CARGO_MANIFEST_DIR");
-            let path = format!("{dir}/tests/fixtures/{name}.txt");
-            for ex in transcript::load(path.as_ref()).expect("load fixture") {
-                // The first one, sent to all ECUs.
-                replies.entry(ex.command).or_insert(ex.response);
-            }
-        }
-        Self {
-            replies,
-            silent: HashMap::new(),
-            drops_on: None,
-            sent: Vec::new(),
-            line: Vec::new(),
-            output: VecDeque::new(),
-            busy: false,
-            only_engine: false,
-        }
-    }
-
-    fn four_cylinders() -> Self {
-        Self::new(&["capture_engine_running", "combined_requests"])
-    }
-
-    fn six_cylinders() -> Self {
-        Self::new(&["capture_second_vehicle_running"])
-    }
-
-    fn answer(&mut self, command: &str) {
-        match command {
-            "ATCRA 7E8" => self.only_engine = true,
-            "ATAR" => self.only_engine = false,
-            _ => {}
-        }
-        if let Some(times) = self.silent.get_mut(command).filter(|n| **n > 0) {
-            *times -= 1;
-            self.busy = true;
-            return;
-        }
-        let recorded = self.replies.get(command).map(String::as_str);
-        let mut reply = recorded.unwrap_or("NO DATA\r\r").to_string();
-        if self.only_engine {
-            let lines = reply.split('\r').filter(|l| !l.starts_with("7E9"));
-            reply = lines.collect::<Vec<_>>().join("\r");
-        }
-        self.output.extend(reply.bytes());
-        self.output.push_back(b'>');
-    }
-}
-
-impl Transport for Car {
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        for &b in data {
-            if std::mem::take(&mut self.busy) {
-                self.output.push_back(b'>'); // interrupted
-            } else if b != b'\r' {
-                self.line.push(b);
-            } else {
-                let command = String::from_utf8(std::mem::take(&mut self.line)).unwrap();
-                let command = command.trim().to_string();
-                self.sent.push(command.clone());
-                self.answer(&command);
-                if self.drops_on.take_if(|c| *c == command).is_some() {
-                    self.output.clear();
-                    return Err(io::Error::other("link dropped"));
-                }
-            }
-        }
-        Ok(())
-    }
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = buf.len().min(self.output.len());
-        for (slot, b) in buf.iter_mut().zip(self.output.drain(..n)) {
-            *slot = b;
-        }
-        Ok(n)
-    }
-    fn clear_input(&mut self) -> io::Result<()> {
-        self.output.clear();
-        Ok(())
-    }
-}
+mod common;
+use common::Car;
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("evoke-obd-capture-{}", std::process::id()));

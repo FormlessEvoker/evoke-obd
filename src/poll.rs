@@ -1,8 +1,9 @@
 //! Asking the engine ECU for its data over and over, on a schedule.
 //!
-//! [`Poller::start`] finds out what the engine ECU supports and how long each signal is.
+//! [`Poller::start`] reads the VIN, then finds out what the engine ECU supports and how long
+//! each signal is.
 //! [`Poller::step`] then sends one request at a time. Everything is reported as an
-//! [`Event`] with the raw reply; nothing is decoded here.
+//! [`Event`] with the raw reply; apart from the VIN, nothing is decoded here.
 //!
 //! - It only reads: every request to the car is a [`ReadRequest`].
 //! - Requests are never sent faster than the configured rate, and slow down on failures.
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant};
 use crate::adapter::{
     ADDRESS_ENGINE, AdapterError, CommandError, Elm, LateReply, RESTORE_ADDRESSING, Reply, Response,
 };
-use crate::support::{FREEZE_FRAME_CODE, MAX_COMBINED, ODOMETER, ReadRequest, Service, Support};
+use crate::support::{
+    FREEZE_FRAME_CODE, MAX_COMBINED, ODOMETER, ReadRequest, Service, Support, VIN,
+};
 use crate::transport::Transport;
 
 /// The highest rate that can be configured. Well below what the ECUs and adapter sustain.
@@ -141,6 +144,9 @@ pub enum Event {
     },
     /// The reply to an earlier request that timed out. Not a reading.
     Late(LateReply),
+    /// Which car this is. Reported once per session, before anything but the replies to the
+    /// VIN request itself. `None` if it couldn't be read, which doesn't end the session.
+    Vehicle { vin: Option<String> },
     /// This combined request never worked, so its signals are now requested one by one.
     Split { request: ReadRequest },
 }
@@ -214,6 +220,7 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
             addressed: false,
         };
         poller.connect()?;
+        poller.identify_car()?;
         poller.discover()?;
         poller.schedule(config);
         Ok(poller)
@@ -286,6 +293,21 @@ impl<'a, T: Transport, F: FnMut(Event), C: Clock> Poller<'a, T, F, C> {
         for command in ADDRESS_ENGINE {
             self.elm.expect_ok(command)?;
         }
+        Ok(())
+    }
+
+    /// Read the VIN, so that whoever stores the samples knows which car they belong to.
+    fn identify_car(&mut self) -> Result<(), PollError> {
+        let request = ReadRequest::item(Service::VehicleInfo, VIN);
+        let mut vin = None;
+        for _attempt in 0..2 {
+            if let Outcome::Good { payload, .. } = self.request(&request)? {
+                // After the mode, the item and the number of VINs.
+                vin = Some(String::from_utf8_lossy(&payload[3..]).into_owned());
+                break;
+            }
+        }
+        (self.on_event)(Event::Vehicle { vin });
         Ok(())
     }
 
@@ -654,6 +676,10 @@ fn answers(request: &[u8], payload: &[u8], lengths: &BTreeMap<u8, usize>) -> boo
                 && data.len().is_multiple_of(9)
                 && data.chunks(9).all(|result| result[0] == id)
         }
+        // One VIN. ECUs without one may send zeros or other filler instead.
+        (0x09, &[VIN]) => data
+            .strip_prefix(&[VIN, 1])
+            .is_some_and(|vin| vin.len() == 17 && vin.iter().all(u8::is_ascii_alphanumeric)),
         _ => false,
     }
 }
@@ -775,6 +801,11 @@ mod tests {
                 misfires,
                 "7E8 10 0A 46 A5 0B 24 03 1D\r7E8 21 00 00 FF FF 00 00 00",
                 "7E8 10 0A 46 A4 0B 24 03 1D\r7E8 21 00 00 FF FF 00 00 00",
+            ),
+            (
+                ReadRequest::item(Service::VehicleInfo, VIN),
+                "7E8 10 14 49 02 01 54 45 53\r7E8 21 54 43 41 52 30 30 30\r7E8 22 30 30 30 30 30 30 31",
+                "7E8 10 14 49 02 01 00 00 00\r7E8 21 00 00 00 00 00 00 00\r7E8 22 00 00 00 00 00 00 00",
             ),
         ] {
             assert!(check(&request, good).is_ok(), "{good}");

@@ -12,3 +12,6 @@ jiff = "1.0.0"
 # default-features off: skips libudev on Linux (easier static builds); enumeration falls back to sysfs.
 serialport = { version = "4.10.1", default-features = false }
 thiserror = "2.0.21"
+
+[workspace]
+members = ["evoke-obd-logger"]

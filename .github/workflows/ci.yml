@@ -28,9 +28,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
 
   build-pi:
     # Raspberry Pi 3B on 64-bit Raspberry Pi OS. Checks that it builds and links; the
@@ -50,4 +50,4 @@ jobs:
           rustup default stable
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - run: cargo build --locked --target aarch64-unknown-linux-gnu
+      - run: cargo build --locked --workspace --target aarch64-unknown-linux-gnu

@@ -48,13 +48,13 @@ struct Log {
 }
 
 impl Log {
-    /// When each request was sent, for all events but [`Event::Late`] and [`Event::Split`].
+    /// When each request was sent, for all events that are about one.
     fn requests(&self) -> Vec<(Duration, String)> {
         let of = |e: &Event| match e {
             Event::Sample { request, .. }
             | Event::Rejected { request, .. }
             | Event::Timeout { request, .. } => Some(request.to_string()),
-            Event::Late(_) | Event::Split { .. } => None,
+            Event::Late(_) | Event::Vehicle { .. } | Event::Split { .. } => None,
         };
         let requests = self.events.iter().filter_map(|(at, e)| Some((*at, of(e)?)));
         requests.collect()
@@ -72,7 +72,8 @@ impl Log {
     }
 
     fn all_samples(&self) -> bool {
-        let sample = |(_, e): &(_, Event)| matches!(e, Event::Sample { .. });
+        let sample =
+            |(_, e): &(_, Event)| matches!(e, Event::Sample { .. } | Event::Vehicle { .. });
         self.events.iter().all(sample)
     }
 
@@ -168,6 +169,29 @@ fn polls_the_first_car_on_schedule() {
 }
 
 #[test]
+fn says_which_car_it_is_before_anything_else() {
+    let log = poll(first_car(), &PollConfig::default(), 1);
+    let vin = Some("TESTCAR0000000001".to_string());
+    assert!(matches!(&log.events[0].1, Event::Sample { request, .. }
+        if request.as_str() == "0902"));
+    assert_eq!(log.events[1].1, Event::Vehicle { vin });
+}
+
+#[test]
+fn a_car_without_a_vin_is_polled_anyway() {
+    let mut car = first_car();
+    car.replies.remove("0902");
+    let log = poll(car, &PollConfig::default(), 10);
+    log.result.as_ref().unwrap();
+    let vehicle = |(_, e): &&(_, Event)| matches!(e, Event::Vehicle { .. });
+    let vehicles: Vec<_> = log.events.iter().filter(vehicle).collect();
+    assert_eq!(vehicles.len(), 1);
+    assert_eq!(vehicles[0].1, Event::Vehicle { vin: None });
+    assert_eq!(log.requests().iter().filter(|r| r.1 == "0902").count(), 2);
+    assert!(log.counts().contains_key(FAST));
+}
+
+#[test]
 fn adapts_to_the_second_car() {
     let log = poll(second_car(), &PollConfig::default(), 60);
     log.result.as_ref().unwrap();
@@ -186,7 +210,8 @@ fn sends_only_reads() {
         let log = poll(car, &PollConfig::default(), 60);
         for command in &log.sent {
             let known = ["01", "02", "03", "06", "07", "AT"];
-            assert!(known.contains(&&command[..2]), "{command}");
+            let known = known.contains(&&command[..2]) || command == "0902";
+            assert!(known, "{command}");
         }
     }
 }

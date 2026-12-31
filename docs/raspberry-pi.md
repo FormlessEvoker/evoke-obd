@@ -5,18 +5,13 @@ the Pi's name or address.
 
 ## Install
 
-On your computer, download the package from a release and copy it over. The Pi itself needs
-no access to GitHub.
+On the Pi, download the package from a
+[release](https://github.com/FormlessEvoker/evoke-obd/releases) and install it. It goes in
+`/tmp` because `apt` shows a harmless notice for packages in a home folder.
 
 ```sh
-gh release download v0.2.0 --repo FormlessEvoker/evoke-obd --pattern '*.deb'
-scp evoke-obd_0.2.0_arm64.deb evoke-pi:
-```
-
-On the Pi:
-
-```sh
-sudo apt install ./evoke-obd_0.2.0_arm64.deb
+wget -P /tmp https://github.com/FormlessEvoker/evoke-obd/releases/download/v0.2.0/evoke-obd_0.2.0_arm64.deb
+sudo apt install /tmp/evoke-obd_0.2.0_arm64.deb
 sudo adduser "$USER" evoke-obd     # to read the logs; log out and in again
 ls /dev/serial/by-id/              # with the adapter plugged in
 sudo nano /etc/evoke-obd/logger.env
@@ -38,6 +33,10 @@ journalctl -u evoke-obd-logger -f
 
 `polling` means that the car answers, and `logging to` names the log file. It only appears
 once there is data.
+
+Without a network, the Pi's clock is wrong after it was off, and so are the dates in the logs.
+Let it join a phone hotspot during the drive, or note the date and start time by hand. If the
+clock is set while logging, the log records by how much, but the file name keeps the old time.
 
 The package also has the command-line tool. Only one program can use the adapter, so stop
 the logger first:
@@ -62,7 +61,7 @@ which numbers the logs.
 ## Upgrade, roll back, remove
 
 Install another version's package in the same way. The logger restarts, and the settings and
-logs stay. An older version needs `sudo apt install --allow-downgrades ./evoke-obd_...deb`.
+logs stay. An older version needs `sudo apt install --allow-downgrades /tmp/evoke-obd_...deb`.
 
 `sudo apt remove evoke-obd` keeps the settings and logs, and `sudo apt purge evoke-obd` keeps
 only the logs.
@@ -82,12 +81,16 @@ only the logs.
 `.github/workflows/release.yml` then checks that the tag matches the version, runs all of CI
 and publishes the package. A version such as `0.3.0-rc.1` becomes a pre-release.
 
-To try a change before releasing it, download the package that CI built for its pull request.
-It has the version from `Cargo.toml`, so if that is already installed, add `--reinstall`:
+To try a change before releasing it, download the package that CI built for its pull request
+on your computer, since that needs a GitHub login, and copy it over:
 
 ```sh
 gh run download RUN_ID --repo FormlessEvoker/evoke-obd --name package
+scp evoke-obd_0.2.0_arm64.deb evoke-pi:/tmp/
 ```
+
+Then install it as above. It has the version from `Cargo.toml`, so if that is already
+installed, add `--reinstall`.
 
 To build it yourself, on Linux or macOS:
 

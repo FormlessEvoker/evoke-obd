@@ -1,4 +1,5 @@
 /target
+*.deb
 # Logs identify the car.
 *.ldjson
 /logs/

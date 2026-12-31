@@ -1,7 +1,7 @@
 # Findings and roadmap
 
-Status as of 2026-12-29, after the first polling sessions on a real car (the first
-vehicle). What to record next is listed in section 12.
+Status as of 2026-12-31, after the logger's first run on a Raspberry Pi in a real car (the
+first vehicle, parked). What to record next is listed in section 12.
 
 ## 1. Where the project stands
 
@@ -284,6 +284,27 @@ three runs of polling sessions.
 The cylinder 4 misfire is still there: about 300 counts in the driving cycle of the
 10-minute run.
 
+### First run on the Raspberry Pi
+
+On 2026-12-31 the package was installed on the Pi and the logger ran on the first vehicle,
+parked with the engine running. It wrote three logs, about 7 minutes in all.
+
+44. **The logger works on the Pi.** 1265 samples, and no rejected replies, timeouts, late
+    replies or split requests. The time per sample was 50 ms at the median and 68 ms at
+    most. The fast signals came every 1.0 s, never more than 1.04 s apart.
+45. **It starts by itself and is soon ready.** After both boots the program started about 30 s
+    after the kernel. Regular polling began about 14 s later, so a drive's first 45 s or so
+    have no regular samples.
+46. **The clock is wrong until the network sets it.** It was about 8 minutes behind after one
+    boot and 5 after the next, and was set about 24 s into each run. The logs recorded both
+    changes. The third file's name has an earlier time than the second's, but the file numbers
+    kept them in order.
+47. **A log without a session end was intact.** The second one stops without the record that a
+    normal stop writes, as after a power cut. All its lines are complete. How much was lost
+    at the end is unknown.
+
+The cylinder 4 misfire count rose from 78 to 591 over the first two logs, while the engine warmed up at idle.
+
 ## 4. Phase 1: `capture` subcommand
 
 **Status: implemented** (`src/capture.rs`, `evoke-obd capture`), with the amendments
@@ -463,7 +484,7 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    can't be produced.
 3. Polling session, in the library. **Implemented** (`src/poll.rs`), tested against a
    simulated car that answers from the fixtures, and tried on a real one while parked
-   (findings 40 to 43), but not yet while driving or on the Pi.
+   (findings 40 to 43), also on the Pi (finding 44), but not yet while driving.
    - Headers on, engine ECU only (`ATSH 7E0`, `ATCRA 7E8`; finding 10). Addressing is
      restored on exit, also after an error.
    - It reads the VIN first and reports it, so that every log can say which car it is from.
@@ -489,7 +510,7 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    - The odometer is read only once, at the start.
 4. Storage in `evoke-obd-logger`, as described under "Log files" below. **Implemented**
    (`evoke-obd-logger/src/log.rs`), with the program around it, tested against a simulated
-   car but not yet on a real one or on the Pi.
+   car and tried on the Pi with a real one while parked (findings 44 to 47).
    - When a session ends, it waits, opens the port again and starts a new one. The wait
      doubles from 2 s to 10 s, and starts over once a session got as far as polling.
    - Files are written on a separate thread, so that a slow SD card can't delay polling. If
@@ -501,7 +522,7 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    runs have to be told apart from the data, e.g. by the run-time counter.
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Installed from
    the package that CI builds, since compiling on a Pi 3B is slow (`docs/raspberry-pi.md`).
-   The package has been tried on an ARM machine in CI, but not yet on the Pi.
+   CI tries the package on an ARM machine, and it works on the Pi (finding 44).
 6. Automatic start (done, in the package) and status light (still to do), both below.
 7. First drives. Until the clock module is fitted, note each drive's date and start time by
    hand, or let the Pi join a phone hotspot during the drive so that it sets its own time.
@@ -722,9 +743,9 @@ power would widen the window after a drive. The server's design is open until on
 ## 11. Open questions
 
 - Whether a permanent install is worth it once plugging in for each drive has been tried.
-- How combined requests and request times hold up on the Pi, while driving and on other
+- How combined requests and request times hold up while driving and on other
   cars.
-- Whether polling holds up while driving. Parked it does (findings 40 to 42).
+- Whether polling holds up while driving. Parked it does (findings 40 to 42 and 44).
 - Whether echo is on again after a real `LV RESET`. The poller relies on it to notice a
   restart whose message was never read. If it isn't, the session ends only after 10 failed
   requests. `examples/poll.rs` can show it, but the adapter didn't restart while cranking

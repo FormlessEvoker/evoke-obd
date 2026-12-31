@@ -299,11 +299,13 @@ parked with the engine running. It wrote three logs, about 7 minutes in all.
     boot and 5 after the next, and was set about 24 s into each run. The logs recorded both
     changes. The third file's name has an earlier time than the second's, but the file numbers
     kept them in order.
-47. **A log without a session end was intact.** The second one stops without the record that a
-    normal stop writes, as after a power cut. All its lines are complete. How much was lost
-    at the end is unknown.
+47. **A log survived a power cut, and logging resumed by itself.** The power was cut while the
+    second log was being written. All its lines are complete, though how much was lost at the
+    end is unknown. When the car was started again, the Pi booted and began the third log
+    without anyone touching it. This was tried once.
 
-The cylinder 4 misfire count rose from 78 to 591 over the first two logs, while the engine warmed up at idle.
+The cylinder 4 misfire count rose from 78 to 591 over the first two logs, while the engine
+warmed up at idle.
 
 ## 4. Phase 1: `capture` subcommand
 

@@ -18,7 +18,7 @@ members = ["evoke-obd-logger"]
 
 [workspace.package]
 # For both crates and the package. Logs and captures record it, and release tags must match it.
-version = "0.2.0"
+version = "0.3.0-rc.1"
 
 [profile.release]
 strip = true

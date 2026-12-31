@@ -1,6 +1,6 @@
 [package]
 name = "evoke-obd-logger"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Log a car's OBD-II data for the length of a drive"
 license = "MIT"
@@ -17,3 +17,28 @@ signal-hook = "0.4.7"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The package for the Raspberry Pi, with both programs. Built with cargo-deb.
+[package.metadata.deb]
+name = "evoke-obd"
+maintainer = "FormlessEvoker"
+extended-description = """\
+Includes a service that logs everything a car's engine ECU offers, and a command-line tool \
+for ELM327/STN-compatible adapters."""
+section = "misc"
+revision = ""
+depends = ""
+license-file = ["../LICENSE", "0"]
+maintainer-scripts = "debian"
+conf-files = ["/etc/evoke-obd/logger.env"]
+assets = [
+    ["target/release/evoke-obd-logger", "usr/bin/", "755"],
+    ["target/release/evoke-obd", "usr/bin/", "755"],
+    ["debian/logger.env", "etc/evoke-obd/", "644"],
+]
+
+[package.metadata.deb.systemd-units]
+unit-name = "evoke-obd-logger"
+# Starts at the next boot. Before that, the port has to be set.
+start = false
+restart-after-upgrade = true

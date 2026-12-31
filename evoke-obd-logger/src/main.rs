@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use clap::builder::NonEmptyStringValueParser;
 use evoke_obd::adapter::Elm;
 use evoke_obd::poll::{PollConfig, SystemClock};
 use evoke_obd::transport::SerialTransport;
@@ -22,7 +23,7 @@ use signal_hook::flag;
 #[command(version)]
 struct Args {
     /// Serial port. On Linux, prefer the fixed name in /dev/serial/by-id/
-    #[arg(short, long, env = "EVOKE_OBD_PORT")]
+    #[arg(short, long, env = "EVOKE_OBD_PORT", value_parser = NonEmptyStringValueParser::new())]
     port: String,
     #[arg(short, long, env = "EVOKE_OBD_BAUD", default_value_t = 115_200)]
     baud: u32,

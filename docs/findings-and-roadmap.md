@@ -24,8 +24,10 @@ ELM327/STN adapter. Implemented so far:
   `deidentify`.
 - `evoke-obd-logger`, a second crate in the same workspace: the record format and the file
   writer, and the program that keeps sessions going (section 6).
-- CI on pull requests and `main`, for both crates: formatting, clippy, tests and a build for a 64-bit
-  Raspberry Pi. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
+- A Debian package for a 64-bit Raspberry Pi with both programs and a systemd service, and
+  releases made by pushing a tag (`docs/raspberry-pi.md`).
+- CI on pull requests and `main`, for both crates: formatting, clippy, tests, and building,
+  installing, upgrading and removing the package. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
   fake one, names the vehicle or date, or has anything else `deidentify` would replace.
 
 Not implemented: anything OBD-level (modes, PIDs, DTCs, VIN, multi-frame handling).
@@ -495,12 +497,12 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
    - Asked to stop (SIGTERM or Ctrl-C), it ends the session, which can take until its setup
      is done, and forces the log to the card.
 
-   Still to do: the settings file (see "Settings"). Until then the port and log folder are
-   command-line options. One session can span an engine restart (finding 41), so engine
+   One session can span an engine restart (finding 41), so engine
    runs have to be told apart from the data, e.g. by the run-time counter.
-5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Cross-compile on
-   the development machine and copy the binary over, since compiling on a Pi 3B is slow.
-6. Automatic start and status light (below).
+5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Installed from
+   the package that CI builds, since compiling on a Pi 3B is slow (`docs/raspberry-pi.md`).
+   The package has been tried on an ARM machine in CI, but not yet on the Pi.
+6. Automatic start (done, in the package) and status light (still to do), both below.
 7. First drives. Until the clock module is fitted, note each drive's date and start time by
    hand, or let the Pi join a phone hotspot during the drive so that it sets its own time.
 8. Clock module, when it arrives; nothing waits for it, and the logger needs no change. The
@@ -549,15 +551,19 @@ SQLite on the Pi was considered. It also survives power cuts, but the logger onl
 and separate files that never change are easier to copy, upload and recover. SQLite remains
 a good place to import logs for analysis (section 8).
 
-**Settings.** One TOML file, e.g. `/etc/evoke-obd/logger.toml`, with the port, the maximum
-rate, the intervals and the log folder.
+**Settings.** The port and baud rate are environment variables, which systemd reads from
+`/etc/evoke-obd/logger.env`. Without a valid port the logger stops with a clear message, but
+a misspelled name goes unnoticed. That is enough while the port is all that has to be set.
+
+Once the rate and intervals need tuning, one TOML file, e.g. `/etc/evoke-obd/logger.toml`,
+with those, the port and the log folder:
 - Priority: command-line flag, environment variable, file, default. Unknown keys and invalid
   values stop startup with a clear message.
 - It can lower the maximum rate but not raise it above 5 per second, and can't add commands.
 - Each log starts with the settings in effect.
 - What the car supports and signal lengths are learned at every start, never saved: they can
   change with the car or its engine.
-- During Pi setup (step 5), a `setup` command finds the adapter, confirms it with `ATI`,
+- A `setup` command finds the adapter, confirms it with `ATI`,
   and writes the file in one step (write a new file, then swap it in). It opens only USB
   ports that look like an adapter. A `check-config` command checks edits made by hand.
 

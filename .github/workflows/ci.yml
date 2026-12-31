@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call: # by release.yml
 
 permissions:
   contents: read
@@ -32,22 +33,29 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
-  build-pi:
-    # Raspberry Pi 3B on 64-bit Raspberry Pi OS. Checks that it builds and links; the
-    # binary may need a newer glibc than the Pi has, so don't copy it over.
-    name: Build for Raspberry Pi (64-bit)
-    runs-on: ubuntu-24.04
+  package:
+    # For a Raspberry Pi with 64-bit Raspberry Pi OS. Runs on ARM to try out the result.
+    name: Package for Raspberry Pi (64-bit)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      TARGET: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust and the ARM linker
+      - name: Install Rust and cargo-deb
         run: |
-          rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-gnu
+          rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - run: cargo build --locked --workspace --target aarch64-unknown-linux-gnu
+          cargo install --locked cargo-deb@3.8.0
+      - run: cargo build --locked --release --workspace --target "$TARGET"
+      - run: cargo deb --locked --no-build --package evoke-obd-logger --target "$TARGET" --output dist/
+      - name: Install, upgrade and remove the package
+        run: .github/test-package.sh dist/*.deb
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 14

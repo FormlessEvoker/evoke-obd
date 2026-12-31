@@ -436,6 +436,32 @@ fn syncs_only_when_due_and_only_new_data() {
 }
 
 #[test]
+fn only_samples_count_as_saved_data() {
+    let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
+    let mut log = new_log(dir.path(), &time);
+    let interval = SYNC_INTERVAL.as_secs();
+    short_session(&mut log, &time, Some(VIN));
+    time.pass(interval);
+    assert!(log.sync_if_due(time.now()).unwrap());
+
+    // The car is off, but the attempts to reach it are still logged.
+    log.error("no answer".into(), time.now()).unwrap();
+    time.pass(interval);
+    assert!(!log.sync_if_due(time.now()).unwrap(), "only an error");
+
+    // Until the car has given its VIN, samples aren't in a file.
+    log.start_session(adapter(), time.now()).unwrap();
+    log.error("still in the file".into(), time.now()).unwrap();
+    log.event(&sample(&time), time.now()).unwrap();
+    time.pass(interval);
+    assert!(!log.sync_if_due(time.now()).unwrap(), "not in a file yet");
+    log.event(&vehicle(Some(VIN)), time.now()).unwrap();
+    log.event(&sample(&time), time.now()).unwrap();
+    time.pass(interval);
+    assert!(log.sync_if_due(time.now()).unwrap());
+}
+
+#[test]
 fn a_folder_that_cannot_be_used_is_an_error() {
     let (dir, time) = (tempfile::tempdir().unwrap(), Time::new());
     let file = dir.path().join("not-a-folder");

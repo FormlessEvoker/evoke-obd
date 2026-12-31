@@ -24,6 +24,23 @@ Names like `/dev/ttyUSB0` can change, so don't use them.
 
 From now on the logger starts whenever the Pi does, and waits for the adapter and the car.
 
+## Status light
+
+The Pi's green light shows whether data is being saved:
+
+| Light | Meaning |
+|---|---|
+| One flash about every 5 seconds | Saving data from the car |
+| Two quick flashes every 2 seconds or so | Running, but waiting for the adapter or car |
+| Dark, always on or flickering | Not logging: still starting, stopped or stuck |
+
+Until the logger starts, the light flickers with the SD card's activity. Once stopped, the
+logger leaves it dark until the Pi restarts.
+
+To use another light, set `EVOKE_OBD_LED` in `logger.env` to its folder in `/sys/class/leds/`,
+or to nothing for none. An LED on a GPIO pin, here 17, gets such a folder from this line in
+`/boot/firmware/config.txt`, after a restart: `dtoverlay=gpio-led,gpio=17,label=evoke-obd`.
+
 ## Check
 
 ```sh

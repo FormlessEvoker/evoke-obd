@@ -50,6 +50,8 @@ struct OpenFile {
     last_sync: Instant,
     /// Has lines that may not be on the disk yet.
     dirty: bool,
+    /// Got a sample since the last [`Log::sync_if_due`] that had something to do.
+    new_samples: bool,
 }
 
 struct Session {
@@ -129,16 +131,19 @@ impl Log {
             let (vin, adapter) = (vin.clone(), session.adapter.clone());
             self.create_file(vin, adapter, now)?;
         }
+        if let (Event::Sample { .. }, Some(file)) = (event, &mut self.file) {
+            file.new_samples = true;
+        }
         self.write_pending(now)
     }
 
     /// Force what was written to the disk if that is due. Call this often, also when there
-    /// is nothing to log. Returns whether new data is now safe.
+    /// is nothing to log. Returns whether new samples are now safe, not just notes and errors.
     pub fn sync_if_due(&mut self, now: Now) -> io::Result<bool> {
         match &mut self.file {
             Some(f) if f.dirty && now.monotonic >= f.last_sync + SYNC_INTERVAL => {
                 f.sync(now.monotonic)?;
-                Ok(true)
+                Ok(std::mem::take(&mut f.new_samples))
             }
             _ => Ok(false),
         }
@@ -299,6 +304,7 @@ impl Log {
             vin,
             last_sync: now.monotonic,
             dirty: false,
+            new_samples: false,
         });
         file.append(&start)?;
         self.write_pending(now)?;

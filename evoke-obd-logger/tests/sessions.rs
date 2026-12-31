@@ -54,7 +54,7 @@ fn run(
         stop: Arc::clone(&stop),
     };
     let config = PollConfig::default();
-    let writer = Writer::start(Log::new(dir, Run::start((&config).into()))).unwrap();
+    let writer = Writer::start(Log::new(dir, Run::start((&config).into())), None).unwrap();
     let attempts = RefCell::new(Vec::new());
     let open = || {
         let n = attempts.borrow().len();

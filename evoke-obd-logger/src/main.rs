@@ -1,7 +1,8 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -9,6 +10,7 @@ use clap::builder::NonEmptyStringValueParser;
 use evoke_obd::adapter::Elm;
 use evoke_obd::poll::{PollConfig, SystemClock};
 use evoke_obd::transport::SerialTransport;
+use evoke_obd_logger::light::Light;
 use evoke_obd_logger::log::Log;
 use evoke_obd_logger::run::Run;
 use evoke_obd_logger::sessions;
@@ -30,6 +32,15 @@ struct Args {
     /// Folder for the logs, created if needed
     #[arg(short, long, env = "EVOKE_OBD_LOG_DIR", default_value = "logs")]
     log_dir: PathBuf,
+    /// LED that shows whether data is being saved, as a folder in /sys/class/leds/. None if
+    /// empty
+    #[arg(
+        long,
+        env = "EVOKE_OBD_LED",
+        default_value = "",
+        hide_default_value = true
+    )]
+    led: String,
 }
 
 fn main() -> Result<()> {
@@ -49,7 +60,9 @@ fn main() -> Result<()> {
     }
 
     let run = Run::start((&config).into());
-    let writer = Writer::start(Log::new(&args.log_dir, run)).context("starting the writer")?;
+    let light = open_light(&args.led);
+    let log = Log::new(&args.log_dir, run);
+    let writer = Writer::start(log, light).context("starting the writer")?;
     let open = || {
         let transport = SerialTransport::open(&args.port, args.baud)
             .map_err(|e| format!("opening {}: {e}", args.port))?;
@@ -57,4 +70,14 @@ fn main() -> Result<()> {
     };
     sessions::run(open, &config, &SystemClock, &writer, &stop);
     writer.finish().context("writing the log")
+}
+
+/// Logging works without it, so problems are only mentioned.
+fn open_light(folder: &str) -> Option<Light> {
+    if folder.is_empty() {
+        return None;
+    }
+    Light::open(Path::new(folder), Instant::now())
+        .inspect_err(|e| eprintln!("no status light, opening {folder}: {e}"))
+        .ok()
 }

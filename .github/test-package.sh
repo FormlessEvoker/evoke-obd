@@ -12,6 +12,7 @@ unit=evoke-obd-logger
 settings=/etc/evoke-obd/logger.env
 logs=/var/lib/evoke-obd
 adapter=/dev/evoke-obd-test
+led=$logs/test-led # Where the service may write.
 
 fail() {
     echo "FAILED: $*" >&2
@@ -67,6 +68,19 @@ expect_message "opening $adapter"
 expect "keeps trying" active "$(state ActiveState)"
 expect "user" evoke-obd "$(ps -o user:20= -p "$(state MainPID)" | tr -d ' ')"
 expect "log folder" "evoke-obd evoke-obd 750" "$(sudo stat -c '%U %G %a' "$logs")"
+
+echo "== Status light"
+expect_message "no status light"
+sudo mkdir "$led"
+sudo touch "$led/brightness" # Only root can write to it, as with a real one.
+echo "EVOKE_OBD_LED=$led" | sudo tee -a "$settings" > /dev/null
+sudo systemctl restart "$unit"
+for _ in $(seq 20); do
+    sudo grep -q 255 "$led/brightness" && break
+    sleep 1
+done
+sudo grep -q 255 "$led/brightness" || fail "the light doesn't flash"
+echo "ok: flashes"
 
 echo "== Adapter present but silent"
 # Its permissions are those of a real serial port. Getting past opening it is what counts.

@@ -6,7 +6,12 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 Environment=EVOKE_OBD_LOG_DIR=/var/lib/evoke-obd
+# The Raspberry Pi's green light.
+Environment=EVOKE_OBD_LED=/sys/class/leds/ACT
 EnvironmentFile=/etc/evoke-obd/logger.env
+# As root, let the logger use the light. It also runs without one.
+ExecStartPre=-+/usr/bin/chgrp evoke-obd ${EVOKE_OBD_LED}/brightness
+ExecStartPre=-+/usr/bin/chmod g+w ${EVOKE_OBD_LED}/brightness
 ExecStart=/usr/bin/evoke-obd-logger
 Restart=always
 RestartSec=5

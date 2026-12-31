@@ -525,7 +525,8 @@ Unplugging is still an abrupt power cut, so crash-safe writes are required from 
 5. Raspberry Pi 3B on 64-bit Raspberry Pi OS Lite, with the adapter on USB. Installed from
    the package that CI builds, since compiling on a Pi 3B is slow (`docs/raspberry-pi.md`).
    CI tries the package on an ARM machine, and it works on the Pi (finding 44).
-6. Automatic start (done, in the package) and status light (still to do), both below.
+6. Automatic start and status light, both below. **Implemented**, but the light has not been
+   tried on the Pi yet.
 7. First drives. Until the clock module is fitted, note each drive's date and start time by
    hand, or let the Pi join a phone hotspot during the drive so that it sets its own time.
 8. Clock module, when it arrives; nothing waits for it, and the logger needs no change. The
@@ -597,8 +598,9 @@ with those, the port and the log folder:
 - **The logger** waits and retries, rather than exiting, when the adapter is missing or the
   engine ECU doesn't answer. It opens the adapter by its fixed `/dev/serial/by-id/` path,
   since `/dev/ttyUSB0` can change.
-- **The status light** shows whether data is being saved. The program blinks it only after
-  a batch has been forced to the card, so a crash can't leave it looking healthy:
+- **The status light** (`evoke-obd-logger/src/light.rs`) shows whether data is being saved.
+  The thread that writes the log blinks it, and only after samples have been forced to the
+  card, so neither a crash nor logged errors can leave it looking healthy:
 
 | Light | Meaning |
 |---|---|
@@ -606,7 +608,8 @@ with those, the port and the log folder:
 | Quick double blink | Running, but waiting for the adapter or car |
 | Neither pattern | Something is wrong |
 
-The Pi's green activity LED may be enough; otherwise use an LED on the GPIO pins.
+It is the Pi's green activity LED. If that is hard to see in the car, a setting switches to an
+LED on the GPIO pins (`docs/raspberry-pi.md`).
 
 ### Phase 2b: refinements
 

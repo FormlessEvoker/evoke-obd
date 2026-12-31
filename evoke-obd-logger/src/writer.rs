@@ -4,10 +4,11 @@ use std::cell::Cell;
 use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evoke_obd::poll::Event;
 
+use crate::light::Light;
 use crate::log::Log;
 use crate::record::Adapter;
 use crate::run::Now;
@@ -38,11 +39,13 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn start(log: Log) -> io::Result<Self> {
+    /// The thread also works the `light`, so that it can't show that data is being saved when
+    /// the thread is stuck or gone.
+    pub fn start(log: Log, light: Option<Light>) -> io::Result<Self> {
         let (queue, messages) = sync_channel(QUEUE);
         let thread = thread::Builder::new()
             .name("writer".into())
-            .spawn(move || write(log, &messages))?;
+            .spawn(move || write(log, light, &messages))?;
         Ok(Self {
             queue,
             thread,
@@ -99,7 +102,11 @@ impl Writer {
     }
 }
 
-fn write(mut log: Log, messages: &Receiver<(Message, Now)>) -> io::Result<()> {
+fn write(
+    mut log: Log,
+    mut light: Option<Light>,
+    messages: &Receiver<(Message, Now)>,
+) -> io::Result<()> {
     let mut path = None;
     loop {
         match messages.recv_timeout(TICK) {
@@ -112,12 +119,15 @@ fn write(mut log: Log, messages: &Receiver<(Message, Now)>) -> io::Result<()> {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return log.finish(Now::read()),
         }
-        log.sync_if_due(Now::read())?;
+        let saved = log.sync_if_due(Now::read())?;
         if log.path() != path.as_deref() {
             path = log.path().map(ToOwned::to_owned);
             if let Some(path) = &path {
                 eprintln!("logging to {}", path.display());
             }
+        }
+        if let Some(light) = &mut light {
+            light.update(saved, Instant::now());
         }
     }
 }

@@ -1,0 +1,4 @@
+# Static builds for the Raspberry Pi. Rust brings everything they need, so this works on any
+# computer once the target is installed: rustup target add aarch64-unknown-linux-musl
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

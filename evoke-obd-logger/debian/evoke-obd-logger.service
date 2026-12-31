@@ -1,0 +1,32 @@
+[Unit]
+Description=Log the car's OBD-II data
+# Never give up. No dependency on the network, since there is none in the car.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+Environment=EVOKE_OBD_LOG_DIR=/var/lib/evoke-obd
+EnvironmentFile=/etc/evoke-obd/logger.env
+ExecStart=/usr/bin/evoke-obd-logger
+Restart=always
+RestartSec=5
+# Missing or invalid settings. Trying again wouldn't help.
+RestartPreventExitStatus=2
+
+User=evoke-obd
+# Owns the serial ports.
+SupplementaryGroups=dialout
+# The logs hold the VIN. Members of the group evoke-obd can read them.
+StateDirectory=evoke-obd
+StateDirectoryMode=0750
+
+# Not ProtectClock or PrivateDevices, which would block the serial port, and not
+# ProcSubset, which would hide the uptime.
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

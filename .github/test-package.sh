@@ -38,6 +38,9 @@ expect_message() {
 }
 install() { sudo apt-get install -y -q --allow-downgrades "$1" > "$work/apt.log" 2>&1 || { cat "$work/apt.log"; fail "installing $1"; }; }
 
+# The programs print Cargo's version. The package's differs for pre-releases: 0.3.0~rc.1 for 0.3.0-rc.1.
+manifest=$(dirname "$0")/../Cargo.toml
+cargo_version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$manifest" | jq -r '.packages[].version' | sort -u)
 version=$(dpkg-deb -f "$deb" Version)
 dpkg-deb -R "$deb" "$work/next"
 sed -i "s/^Version: .*/Version: $version+next/" "$work/next/DEBIAN/control"
@@ -46,8 +49,8 @@ chmod 755 "$work"
 
 echo "== New installation"
 install "$deb"
-expect "logger version" "evoke-obd-logger $version" "$(evoke-obd-logger --version)"
-expect "tool version" "evoke-obd $version" "$(evoke-obd --version)"
+expect "logger version" "evoke-obd-logger $cargo_version" "$(evoke-obd-logger --version)"
+expect "tool version" "evoke-obd $cargo_version" "$(evoke-obd --version)"
 evoke-obd ports
 expect "starts at boot" enabled "$(systemctl is-enabled "$unit")"
 expect "not started yet" inactive "$(state ActiveState)"

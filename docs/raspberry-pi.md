@@ -10,8 +10,8 @@ On the Pi, download the package from a
 `/tmp` because `apt` shows a harmless notice for packages in a home folder.
 
 ```sh
-wget -P /tmp https://github.com/FormlessEvoker/evoke-obd/releases/download/v0.2.0/evoke-obd_0.2.0_arm64.deb
-sudo apt install /tmp/evoke-obd_0.2.0_arm64.deb
+wget -P /tmp https://github.com/FormlessEvoker/evoke-obd/releases/download/v0.3.0/evoke-obd_0.3.0_arm64.deb
+sudo apt install /tmp/evoke-obd_0.3.0_arm64.deb
 sudo adduser "$USER" evoke-obd     # to read the logs; log out and in again
 ls /dev/serial/by-id/              # with the adapter plugged in
 sudo nano /etc/evoke-obd/logger.env
@@ -91,8 +91,8 @@ only the logs.
 
    ```sh
    git switch main && git pull
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.3.0
+   git push origin v0.3.0
    ```
 
 `.github/workflows/release.yml` then checks that the tag matches the version, runs all of CI
@@ -103,7 +103,7 @@ on your computer, since that needs a GitHub login, and copy it over:
 
 ```sh
 gh run download RUN_ID --repo FormlessEvoker/evoke-obd --name package
-scp evoke-obd_0.2.0_arm64.deb evoke-pi:/tmp/
+scp evoke-obd_0.3.0_arm64.deb evoke-pi:/tmp/
 ```
 
 Then install it as above. It has the version from `Cargo.toml`, so if that is already

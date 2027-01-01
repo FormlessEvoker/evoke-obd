@@ -20,7 +20,7 @@ Raspberry Pi in one of them while parked. Neither the logger nor its status ligh
 tried on a drive yet.
 
 Data is stored exactly as the car sent it. **It isn't decoded into readable values or trouble
-codes yet**; that is a later step in the [roadmap](docs/findings-and-roadmap.md).
+codes yet**; that is a later step in the [roadmap](docs/roadmap.md).
 
 ## What you need
 
@@ -110,7 +110,8 @@ cleaned this way yet, so don't share those.
 - [Raspberry Pi guide](docs/raspberry-pi.md): installing and running the logger
 - [Architecture](docs/architecture.md): how it works inside
 - [Contributing](CONTRIBUTING.md): building, testing and releasing
-- [Findings and roadmap](docs/findings-and-roadmap.md): what real cars taught us, and what's next
+- [Findings](docs/findings.md): what real cars taught us
+- [Roadmap](docs/roadmap.md): what's next, and open questions
 
 The project is also a Rust library, which isn't on crates.io yet. For its documentation, run
 `cargo doc --open` in the repository.

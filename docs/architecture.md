@@ -1,9 +1,9 @@
 # Architecture
 
 How the parts of evoke-obd fit together, and the rules they follow. For the details of a
-module, see the library's own documentation: `cargo doc --workspace --no-deps --open`. For the
-reasons behind decisions and the measurements they rest on, see
-[Findings and roadmap](findings-and-roadmap.md).
+module, see the library's own documentation: `cargo doc --workspace --no-deps --open`. Numbered
+findings are measurements from real cars, in [Findings](findings.md). What comes next is in the
+[Roadmap](roadmap.md).
 
 ## The parts
 
@@ -61,7 +61,34 @@ adapter layer writes and the replay transport reads. `deidentify` cleans such re
 Before regular polling, a session reads the VIN, asks the engine ECU what it supports and
 reads each live signal once to learn its length. This takes about 15 seconds. The lengths are
 needed because later requests ask for up to six signals at once, and the combined reply can
-only be split by knowing how long each one is.
+only be split by knowing how long each one is (findings 23 and 32).
+
+## What is polled
+
+Engine health comes first and fuel economy second. The logger asks for everything live that the
+engine ECU supports, about 40 signals on the first car tested:
+
+| Every | What | Requests per second |
+|---|---|---|
+| 1 s | Engine speed, load, vehicle speed, intake pressure, airflow, throttle | 1 |
+| 5 s | Every other live signal, six per request | About 1.2 |
+| 10 s | Misfire counts, one request per cylinder | 0.4 with four cylinders |
+| 1 min | Stored and pending trouble codes | Under 0.1 |
+| Once per session | VIN, what is supported, odometer, freeze frame (conditions stored with a code) | |
+
+That is under 3 requests per second. The limit of 5 can't be raised, and is well below the 20 or
+so that the adapter and ECU can sustain (finding 24). If a car needs more than 80% of the limit,
+all intervals are stretched by the same factor.
+
+## What a capture does
+
+`capture` records as much as it can once, as a labelled test recording. It sets up the adapter,
+asks every ECU what it supports, reads the trouble codes, and then requests everything listed, one
+item at a time. Finally it asks the engine ECU alone, with up to six signals per request, to show
+whether the car supports that. If no ECU answers, it ends early.
+
+The requests have changed between versions, so older recordings can't all be replayed through
+`capture`. They still work with `raw --replay` and as test data.
 
 ## When something goes wrong
 
@@ -90,6 +117,28 @@ only be split by knowing how long each one is.
 - **The light can't lie.** It is worked by the thread that writes the log, and only signals
   "saving" once samples are on the card.
 
+## Why it is built this way
+
+- **Files of JSON lines, not SQLite.** SQLite also survives power cuts, but the logger only
+  appends, and separate files that never change are easier to copy, upload and recover. SQLite
+  suits analysis later.
+- **No "unfinished" file names.** Almost every run ends with a power cut, so nearly all files
+  would keep such a name.
+- **Files are numbered.** A Pi without a network often has the wrong time, so dates alone can't
+  put them in order (finding 46).
+- **A session without a VIN gets its own file** if the current file has one, since it may be
+  another car.
+- **One process owns the adapter**, which handles one request at a time and keeps its settings
+  between requests.
+- **No silent resets.** After a timeout the adapter isn't reset, because that would undo the
+  settings that limit it to the engine ECU.
+- **Only the engine ECU is polled.** Several ECUs answer the same request, with slightly different
+  values and in varying order (findings 13 and 17).
+- **The logger is one Rust program under systemd.** Supervising it from Elixir was considered, but
+  adds parts without solving a current problem.
+- **The library and command-line tool share a crate.** Splitting them can wait until something
+  needs it.
+
 ## The log format
 
 A log has one JSON object per line. The first is a header with the VIN, adapter, settings and
@@ -100,8 +149,12 @@ clock status. This is a sample, a reply to `010C`:
 ```
 
 `t_ms` and the other `_ms` times count from the start of the run, and stay right even if the
-clock is wrong, as it often is on a Pi without a network. All record types are defined in
-[`record.rs`](../evoke-obd-logger/src/record.rs).
+clock is wrong, as it often is on a Pi without a network. The header says whether the clock could
+be trusted, and a later change to it is logged, which corrects the dates of the whole run.
+
+A program that reads logs should skip an incomplete last line, which is normal after a power cut,
+but report a broken line anywhere else, since the card may be damaged. All record types are defined
+in [`record.rs`](../evoke-obd-logger/src/record.rs).
 
 ## How it is tested
 

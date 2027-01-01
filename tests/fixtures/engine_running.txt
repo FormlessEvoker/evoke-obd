@@ -1,5 +1,5 @@
 # Ignition: engine running. 14.2 V, two ECUs answering, warm idle.
-# Was misnamed key_in_engine_off.txt until 2026-11-17 (see finding 8 in docs/findings-and-roadmap.md).
+# Was misnamed key_in_engine_off.txt until 2026-11-17 (see finding 8 in docs/findings.md).
 > ATZ
 < \r\rELM327 v1.4b\r\r
 > ATE0

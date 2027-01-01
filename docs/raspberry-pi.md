@@ -24,6 +24,14 @@ Names like `/dev/ttyUSB0` can change, so don't use them.
 
 From now on the logger starts whenever the Pi does, and waits for the adapter and the car.
 
+## On a drive
+
+Connect and disconnect everything while parked, and keep the cables clear of the pedals.
+
+1. Start the engine, plug in the adapter, then power the Pi.
+2. Before driving off, wait until the [status light](#status-light) shows that data is being saved.
+3. After parking, unplug the Pi, then the adapter. The logger is made for sudden power cuts.
+
 ## Status light
 
 The Pi's green light shows whether data is being saved:

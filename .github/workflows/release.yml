@@ -1,7 +1,7 @@
 name: Release
 
 # To release, set the version in Cargo.toml, merge that, then push a tag: v0.2.0 for version
-# 0.2.0. See docs/raspberry-pi.md.
+# 0.2.0. See CONTRIBUTING.md.
 on:
   push:
     tags: ["v*"]

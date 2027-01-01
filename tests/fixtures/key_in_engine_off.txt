@@ -1,5 +1,5 @@
 # Ignition: key in, not turned. 11.7 V, one ECU answering.
-# Was misnamed engine_running.txt until 2026-11-17 (see finding 8 in docs/findings-and-roadmap.md).
+# Was misnamed engine_running.txt until 2026-11-17 (see finding 8 in docs/findings.md).
 > ATZ
 < ATZ\r\r\rELM327 v1.4b\r\r
 > ATE0

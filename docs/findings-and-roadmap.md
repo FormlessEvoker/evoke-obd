@@ -25,7 +25,7 @@ ELM327/STN adapter. Implemented so far:
 - `evoke-obd-logger`, a second crate in the same workspace: the record format and the file
   writer, and the program that keeps sessions going (section 6).
 - A Debian package for a 64-bit Raspberry Pi with both programs and a systemd service, and
-  releases made by pushing a tag (`docs/raspberry-pi.md`).
+  releases made by pushing a tag (`CONTRIBUTING.md`).
 - CI on pull requests and `main`, for both crates: formatting, clippy, tests, and building,
   installing, upgrading and removing the package. `tests/fixture_privacy.rs` fails if a fixture holds a VIN other than the
   fake one, names the vehicle or date, or has anything else `deidentify` would replace.

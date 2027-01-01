@@ -82,38 +82,3 @@ logs stay. An older version needs `sudo apt install --allow-downgrades /tmp/evok
 
 `sudo apt remove evoke-obd` keeps the settings and logs, and `sudo apt purge evoke-obd` keeps
 only the logs.
-
-## Make a release
-
-1. Set the version in `Cargo.toml` under `[workspace.package]`, run `cargo build` to update
-   `Cargo.lock`, and merge that. Both programs, the library and the package share it.
-2. Tag the merged commit:
-
-   ```sh
-   git switch main && git pull
-   git tag v0.3.0
-   git push origin v0.3.0
-   ```
-
-`.github/workflows/release.yml` then checks that the tag matches the version, runs all of CI
-and publishes the package. A version such as `0.3.0-rc.1` becomes a pre-release.
-
-To try a change before releasing it, download the package that CI built for its pull request
-on your computer, since that needs a GitHub login, and copy it over:
-
-```sh
-gh run download RUN_ID --repo FormlessEvoker/evoke-obd --name package
-scp evoke-obd_0.3.0_arm64.deb evoke-pi:/tmp/
-```
-
-Then install it as above. It has the version from `Cargo.toml`, so if that is already
-installed, add `--reinstall`.
-
-To build it yourself, on Linux or macOS:
-
-```sh
-rustup target add aarch64-unknown-linux-musl
-cargo install --locked cargo-deb
-cargo build --release --workspace --target aarch64-unknown-linux-musl
-cargo deb --no-build --package evoke-obd-logger --target aarch64-unknown-linux-musl
-```

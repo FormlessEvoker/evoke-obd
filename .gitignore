@@ -3,7 +3,7 @@
 # Logs identify the car.
 *.ldjson
 *.db
-*.db-journal
+*.db-*
 *.sqlite*
 /logs/
 captures/*

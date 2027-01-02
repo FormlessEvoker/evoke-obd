@@ -17,7 +17,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
 const VIN: &str = "TESTCAR0000000001";
-const HEADER: &str = r#"{"t_ms":1000,"at":"2026-01-02T03:04:06.000Z","session":1,"type":"header","format":1,"run_started":"2026-01-02T03:04:05.000Z","vin":"TESTCAR0000000001","clock":{"hardware":false,"network":true}}"#;
+const HEADER: &str = r#"{"t_ms":1000,"at":"2026-01-02T03:04:06.000Z","session":1,"type":"header","format":1,"run_started":"2026-01-02T03:04:05.000Z","vin":"TESTCAR0000000001","clock":{"checked_ms":1100,"checked_at":"2026-01-02T03:04:06.100Z","hardware":false,"network":true}}"#;
 
 fn sample(t_ms: u64, session: u32, request: &str, reply: &str) -> String {
     let at = "2026-01-02T03:04:05Z".parse::<Timestamp>().unwrap();
@@ -199,6 +199,29 @@ fn says_if_the_clock_was_never_set() {
     assert!(!summarize(&parse(&drive())).contains("uncertain"));
 }
 
+/// The header's time is from before its clock check, and records noted before the file was created
+/// come after it.
+#[test]
+fn the_latest_look_at_the_clock_counts() {
+    let header = HEADER.replace("03:04:06.100Z", "05:04:06.100Z");
+    let older = sample(500, 1, "010C", "7E8 04 41 0C 0A F0");
+    for text in [
+        format!("{header}\n"),
+        format!("{header}\n{older}\n"),
+        // It moved, so it was set, even if the status missed that.
+        format!("{header}\n{older}\n").replace(r#""network":true"#, r#""network":false"#),
+    ] {
+        let log = parse(&text);
+        assert!(log.clock.is_set);
+        assert_eq!(log.clock.correction, SignedDuration::from_hours(2));
+        assert_eq!(log.clock.at(500).to_string(), "2026-01-02T05:04:05.5Z");
+    }
+    // Something later still counts more.
+    let newer = sample(3000, 1, "010C", "7E8 04 41 0C 0A F0");
+    let log = parse(&format!("{header}\n{newer}\n"));
+    assert_eq!(log.clock.correction, SignedDuration::ZERO);
+}
+
 #[test]
 fn exports_a_column_per_signal() {
     let expected = "\
@@ -289,4 +312,64 @@ fn the_program_never_overwrites_by_itself() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with("000001_x.ldjson\n") && !text.contains(VIN));
     assert_eq!(fs::read_to_string(&good).unwrap(), drive());
+}
+
+/// Whatever the file to write is called, and however the log is reached.
+#[test]
+fn force_never_harms_a_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| -> PathBuf { dir.path().join(name) };
+    fs::create_dir(file("sub")).unwrap();
+
+    // The same file by another path.
+    let odd = file("log.csv");
+    fs::write(&odd, drive()).unwrap();
+    let detour = file("sub").join("..");
+    let detour = detour.to_str().unwrap();
+    assert!(
+        !run(&["export", "--force", "--dir", detour], &[&odd])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&odd).unwrap(), drive());
+
+    // Another of the logs.
+    let log = file("log.ldjson");
+    fs::write(&log, drive()).unwrap();
+    assert!(!run(&["export", "--force"], &[&log, &odd]).status.success());
+    assert_eq!(fs::read_to_string(&odd).unwrap(), drive());
+
+    // A hard link is replaced, and the log it shared its contents with is kept.
+    let (linked, table) = (file("linked.ldjson"), file("linked.csv"));
+    fs::write(&linked, drive()).unwrap();
+    fs::hard_link(&linked, &table).unwrap();
+    assert!(run(&["export", "--force"], &[&linked]).status.success());
+    assert_eq!(fs::read_to_string(&linked).unwrap(), drive());
+    assert!(
+        fs::read_to_string(&table)
+            .unwrap()
+            .starts_with("time (UTC)")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn force_never_writes_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| -> PathBuf { dir.path().join(name) };
+    let (log, other) = (file("a.ldjson"), file("other.ldjson"));
+    fs::write(&log, drive()).unwrap();
+    fs::write(&other, drive()).unwrap();
+
+    symlink(&log, file("a.csv")).unwrap();
+    assert!(!run(&["export", "--force"], &[&log]).status.success());
+    assert_eq!(fs::read_to_string(&log).unwrap(), drive());
+
+    // To a log that isn't among those to export, so only the link is replaced.
+    fs::remove_file(file("a.csv")).unwrap();
+    symlink(&other, file("a.csv")).unwrap();
+    assert!(run(&["export", "--force"], &[&log]).status.success());
+    assert_eq!(fs::read_to_string(&other).unwrap(), drive());
+    assert!(!file("a.csv").is_symlink());
 }

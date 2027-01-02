@@ -91,7 +91,7 @@ enum Record {
     Header {
         format: u32,
         run_started: String,
-        clock: ClockStatus,
+        clock: ClockCheck,
     },
     Sample {
         request: String,
@@ -114,8 +114,11 @@ enum Record {
     Other,
 }
 
+/// Made while the file was being created, so it can be later than the header's own time.
 #[derive(Deserialize)]
-struct ClockStatus {
+struct ClockCheck {
+    checked_ms: u64,
+    checked_at: String,
     hardware: Option<bool>,
     network: Option<bool>,
 }
@@ -128,7 +131,7 @@ impl Log {
     pub fn parse(bytes: &[u8]) -> Result<Self, LogError> {
         let mut lines = bytes.split(|&b| b == b'\n').enumerate().peekable();
         let first = lines.next().and_then(|(_, line)| parse_line(line));
-        let (first_start, first) = first.ok_or(LogError::NoHeader)?;
+        let (_, first) = first.ok_or(LogError::NoHeader)?;
         let Record::Header {
             format,
             run_started,
@@ -142,7 +145,11 @@ impl Log {
         }
         let noted_start: Timestamp = run_started.parse().map_err(|_| LogError::NoHeader)?;
 
-        let mut started = first_start;
+        // By the latest look at the clock. That isn't always the last line: records from before the
+        // file was created follow the header.
+        let mut started =
+            run_start(&clock.checked_at, clock.checked_ms).ok_or(LogError::NoHeader)?;
+        let mut latest_ms = clock.checked_ms;
         let mut is_set = clock.hardware == Some(true) || clock.network == Some(true);
         let mut samples = Vec::new();
         let mut problems = Problems::default();
@@ -162,7 +169,9 @@ impl Log {
                 }
                 continue;
             };
-            started = start;
+            if line.t_ms >= latest_ms {
+                (started, latest_ms) = (start, line.t_ms);
+            }
             match line.record {
                 Record::Sample {
                     request,
@@ -219,9 +228,14 @@ impl Log {
 /// The line, and when the run started by the clock at that time. `None` if it's broken.
 fn parse_line(line: &[u8]) -> Option<(Timestamp, Line)> {
     let line: Line = serde_json::from_slice(line).ok()?;
-    let at: Timestamp = line.at.parse().ok()?;
-    let passed = SignedDuration::from_millis(line.t_ms.try_into().ok()?);
-    Some((at.checked_sub(passed).ok()?, line))
+    Some((run_start(&line.at, line.t_ms)?, line))
+}
+
+/// When the run started, if it was `at` by the clock `t_ms` later.
+fn run_start(at: &str, t_ms: u64) -> Option<Timestamp> {
+    let at: Timestamp = at.parse().ok()?;
+    let passed = SignedDuration::from_millis(t_ms.try_into().ok()?);
+    at.checked_sub(passed).ok()
 }
 
 impl Clock {

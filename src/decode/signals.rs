@@ -1,7 +1,11 @@
 //! What the bytes of each live signal mean, from the OBD-II standard (SAE J1979).
 //!
-//! Signals that aren't listed, or have another length than expected, are returned as the bytes
-//! they are, so nothing is lost or guessed.
+//! Signals that aren't listed, have another length than expected, or may have another scale on
+//! this car, are returned as the bytes they are, so nothing is lost or guessed.
+//!
+//! The formulas were checked against the sources listed in `docs/architecture.md`.
+
+use std::collections::BTreeSet;
 
 use super::{Code, Reading, Value};
 
@@ -100,8 +104,75 @@ const NUMBERS: &[Number] = &[
     number(0xA6, 4, "odometer", "km", (0.1, 0.0)),
 ];
 
+/// The list of which signals from `41` to `60` the car supports.
+const SUPPORTED_41_TO_60: u8 = 0x40;
+/// Signals that say how large others can get. If that isn't the usual, neither is their scale.
+const FULL_SCALES: u8 = 0x4F;
+const FULL_SCALE_AIRFLOW: u8 = 0x50;
+
+/// Signals that can't be decoded with the usual formula, because their scale differs on this
+/// car, or may differ and isn't known yet.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Rescaled(BTreeSet<u8>);
+
+impl Rescaled {
+    /// Learn from `data`, the value of signal `pid`, if it says anything about scales.
+    pub(super) fn learn(&mut self, pid: u8, data: &[u8]) {
+        match (pid, data) {
+            // Until their values are read, all they could apply to is in doubt.
+            (SUPPORTED_41_TO_60, &[_, b, _, _]) => {
+                self.set(rescaled_by([true; 4]), b & 0x02 != 0);
+                self.set(vec![0x10], b & 0x01 != 0);
+            }
+            (FULL_SCALES, &[a, b, c, d]) => {
+                self.set(rescaled_by([true; 4]), false);
+                // The same as the usual full scale, or 0, changes nothing.
+                let usual = [2, 8, 128, 0];
+                let maxima = [a, b, c, d];
+                let changed = std::array::from_fn(|i| maxima[i] != 0 && maxima[i] != usual[i]);
+                self.set(rescaled_by(changed), true);
+            }
+            // The other bytes are reserved.
+            (FULL_SCALE_AIRFLOW, &[a, _, _, _]) => self.set(vec![0x10], a != 0),
+            _ => {}
+        }
+    }
+
+    fn set(&mut self, pids: Vec<u8>, rescaled: bool) {
+        for pid in pids {
+            if rescaled {
+                self.0.insert(pid);
+            } else {
+                self.0.remove(&pid);
+            }
+        }
+    }
+}
+
+/// The signals that hold any of these quantities. The voltage and current are of oxygen sensors,
+/// and the pressure is that of the intake manifold.
+fn rescaled_by([lambda, voltage, current, pressure]: [bool; 4]) -> Vec<u8> {
+    let mut pids = Vec::new();
+    if lambda {
+        pids.push(0x44);
+    }
+    if lambda || voltage {
+        pids.extend(0x24..=0x2B);
+    }
+    if lambda || current {
+        pids.extend(0x34..=0x3B);
+    }
+    if pressure {
+        pids.push(0x0B);
+    }
+    pids
+}
+
 /// The readings in `data`, the value of signal `pid`. Never empty.
-pub(super) fn decode(pid: u8, data: &[u8]) -> Vec<Reading> {
+pub(super) fn decode(pid: u8, data: &[u8], rescaled: &Rescaled) -> Vec<Reading> {
+    if rescaled.0.contains(&pid) {
+        return raw(pid, data);
+    }
     if let Some(n) = NUMBERS.iter().find(|n| n.pid == pid) {
         if data.len() == n.bytes {
             return vec![num(n.name, n.unit, unsigned(data) * n.scale + n.offset)];
@@ -109,6 +180,10 @@ pub(super) fn decode(pid: u8, data: &[u8]) -> Vec<Reading> {
     } else if let Some(readings) = decode_parts(pid, data) {
         return readings;
     }
+    raw(pid, data)
+}
+
+fn raw(pid: u8, data: &[u8]) -> Vec<Reading> {
     let hex: Vec<String> = data.iter().map(|b| format!("{b:02X}")).collect();
     vec![Reading {
         name: format!("signal {pid:02X}"),
@@ -153,6 +228,14 @@ fn decode_parts(pid: u8, data: &[u8]) -> Option<Vec<Reading>> {
             }
             readings
         }
+        // Instead of `13`, on cars with more than two banks.
+        (0x1D, &[a]) => {
+            let fitted = (0..8).filter(|n| a >> n & 1 == 1);
+            let names: Vec<String> = fitted
+                .map(|n| format!("B{}S{}", n / 2 + 1, n % 2 + 1))
+                .collect();
+            vec![text("oxygen sensors fitted (4 banks)", names.join(" "))]
+        }
         (0x1C, &[a]) => vec![text("OBD standard", obd_standard(a))],
         (0x24..=0x2B, &[a, b, c, d]) => {
             let sensor = format!("wideband sensor {}", pid - 0x23);
@@ -184,7 +267,21 @@ fn decode_parts(pid: u8, data: &[u8]) -> Option<Vec<Reading>> {
             "",
             incomplete(b, c, d),
         )],
+        (FULL_SCALES, &[a, b, c, d]) => vec![
+            text("full scale of lambda", full_scale(a, 1, "")),
+            text("full scale of sensor voltage", full_scale(b, 1, " V")),
+            text("full scale of sensor current", full_scale(c, 1, " mA")),
+            text("full scale of manifold pressure", full_scale(d, 10, " kPa")),
+        ],
+        (FULL_SCALE_AIRFLOW, &[a, _, _, _]) => {
+            vec![text("full scale of airflow", full_scale(a, 10, " g/s"))]
+        }
         (0x51, &[a]) => vec![text("fuel type", fuel_type(a))],
+        // Signed, like `32`, but in steps of 1 Pa.
+        (0x54, &[a, b]) => {
+            let pressure = f64::from(i16::from_be_bytes([a, b]));
+            vec![num("evaporative system pressure (wide)", "Pa", pressure)]
+        }
         // The second byte is for a third or fourth bank, and some cars leave it out.
         (0x55..=0x58, [first, rest @ ..]) if rest.len() <= 1 => {
             let term = if pid % 2 == 1 { "short" } else { "long" };
@@ -206,11 +303,34 @@ fn decode_parts(pid: u8, data: &[u8]) -> Option<Vec<Reading>> {
             };
             vec![text("gear selector", gear)]
         }
+        (0x66, &[used, a, b, c, d]) if used & 0x03 != 0 => {
+            let sensors = [("airflow sensor A", [a, b]), ("airflow sensor B", [c, d])];
+            let sensors = sensors.iter().enumerate();
+            sensors
+                .filter(|(i, _)| used >> i & 1 == 1)
+                .map(|(_, (name, raw))| num(*name, "g/s", unsigned(raw) / 32.0))
+                .collect()
+        }
         (0x67, [used, sensors @ ..]) if sensors.len() == 2 => {
             temperatures("coolant temperature sensor", *used, sensors)?
         }
         (0x68, [used, sensors @ ..]) if sensors.len() == 6 => {
             temperatures("intake air temperature sensor", *used, sensors)?
+        }
+        (0x9D, &[a, b, c, d]) => vec![
+            num("engine fuel rate", "g/s", unsigned(&[a, b]) * 0.02),
+            num("vehicle fuel rate", "g/s", unsigned(&[c, d]) * 0.02),
+        ],
+        (0xA4, &[used, gear, a, b]) if used & 0x03 != 0 => {
+            let mut readings = Vec::new();
+            if used & 0x01 != 0 {
+                // 0 is neutral. Reverse can be reported as 1.
+                readings.push(num("gear", "", f64::from(gear >> 4)));
+            }
+            if used & 0x02 != 0 {
+                readings.push(num("gear ratio", "", unsigned(&[a, b]) * 0.001));
+            }
+            readings
         }
         _ => return None,
     })
@@ -233,6 +353,14 @@ fn incomplete(b: u8, c: u8, d: u8) -> f64 {
     f64::from((b & b >> 4 & 0x07).count_ones() + (c & d).count_ones())
 }
 
+/// 0 stands for the usual.
+fn full_scale(value: u8, factor: u32, unit: &str) -> String {
+    match value {
+        0 => "standard".into(),
+        _ => format!("{}{unit}", u32::from(value) * factor),
+    }
+}
+
 fn fuel_system(status: u8) -> String {
     let known = match status {
         0 => "off",
@@ -241,6 +369,11 @@ fn fuel_system(status: u8) -> String {
         0x04 => "open loop (load or fuel cut)",
         0x08 => "open loop (fault)",
         0x10 => "closed loop (fault)",
+        // From newer editions of the standard, for cars that control the banks separately.
+        0x20 => "bank 2 open loop (cold)",
+        0x40 => "bank 2 open loop (load or fuel cut)",
+        0x44 => "both banks open loop (load or fuel cut)",
+        0x80 => "bank 2 open loop (fault)",
         _ => return format!("unknown ({status:02X})"),
     };
     known.into()
@@ -261,6 +394,25 @@ fn obd_standard(code: u8) -> String {
         11 => "JOBD and OBD-II",
         12 => "JOBD and EOBD",
         13 => "JOBD with EOBD and OBD-II",
+        // The sources disagree on 14 to 16.
+        17 => "EMD",
+        18 => "EMD+",
+        19 => "heavy-duty OBD (partial)",
+        20 => "heavy-duty OBD",
+        21 => "WWH-OBD",
+        23 => "heavy-duty EOBD stage I",
+        24 => "heavy-duty EOBD stage I with NOx control",
+        25 => "heavy-duty EOBD stage II",
+        26 => "heavy-duty EOBD stage II with NOx control",
+        27 => "heavy-duty zero emission",
+        28 => "Brazil phase 1",
+        29 => "Brazil phase 2",
+        30 => "Korea",
+        31 => "India I",
+        32 => "India II",
+        33 => "heavy-duty Euro VI",
+        34 => "OBD with OBD-II and heavy-duty OBD",
+        35 => "Brazil phase 3",
         _ => return format!("unknown ({code})"),
     };
     known.into()
@@ -276,6 +428,21 @@ fn fuel_type(code: u8) -> String {
         6 => "CNG",
         7 => "propane",
         8 => "electric",
+        9 => "bi-fuel on gasoline",
+        10 => "bi-fuel on methanol",
+        11 => "bi-fuel on ethanol",
+        12 => "bi-fuel on LPG",
+        13 => "bi-fuel on CNG",
+        14 => "bi-fuel on propane",
+        15 => "bi-fuel on electricity",
+        16 => "bi-fuel on electricity and engine",
+        17 => "hybrid gasoline",
+        18 => "hybrid ethanol",
+        19 => "hybrid diesel",
+        20 => "hybrid on electricity",
+        21 => "hybrid on electricity and engine",
+        22 => "hybrid regenerating",
+        23 => "bi-fuel on diesel",
         _ => return format!("unknown ({code})"),
     };
     known.into()
@@ -311,7 +478,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn show(pid: u8, data: &[u8]) -> Vec<String> {
-        decode(pid, data).iter().map(Reading::to_string).collect()
+        show_with(&Rescaled::default(), pid, data)
+    }
+
+    fn show_with(rescaled: &Rescaled, pid: u8, data: &[u8]) -> Vec<String> {
+        let readings = decode(pid, data, rescaled);
+        readings.iter().map(Reading::to_string).collect()
     }
 
     /// Worked out by hand from the standard's formulas.
@@ -402,6 +574,63 @@ mod tests {
                     "secondary long-term fuel trim bank 4: -100 %",
                 ],
             ),
+            (
+                0x03,
+                &[0x44, 0x12],
+                &[
+                    "fuel system 1: both banks open loop (load or fuel cut)",
+                    "fuel system 2: unknown (12)",
+                ],
+            ),
+            (0x1C, &[0x21], &["OBD standard: heavy-duty Euro VI"]),
+            (0x1C, &[0x0E], &["OBD standard: unknown (14)"]),
+            (
+                0x1D,
+                &[0x87],
+                &["oxygen sensors fitted (4 banks): B1S1 B1S2 B2S1 B4S2"],
+            ),
+            (
+                0x4F,
+                &[0x00, 0x08, 0x00, 0x28],
+                &[
+                    "full scale of lambda: standard",
+                    "full scale of sensor voltage: 8 V",
+                    "full scale of sensor current: standard",
+                    "full scale of manifold pressure: 400 kPa",
+                ],
+            ),
+            (
+                0x50,
+                &[0x64, 0x00, 0x00, 0x00],
+                &["full scale of airflow: 1000 g/s"],
+            ),
+            (0x51, &[0x11], &["fuel type: hybrid gasoline"]),
+            (
+                0x54,
+                &[0xFF, 0x38],
+                &["evaporative system pressure (wide): -200 Pa"],
+            ),
+            (
+                0x66,
+                &[0x01, 0x01, 0x90, 0xFF, 0xFF],
+                &["airflow sensor A: 12.5 g/s"],
+            ),
+            (
+                0x66,
+                &[0x03, 0x01, 0x90, 0x00, 0x20],
+                &["airflow sensor A: 12.5 g/s", "airflow sensor B: 1 g/s"],
+            ),
+            (
+                0x9D,
+                &[0x00, 0x32, 0x00, 0x64],
+                &["engine fuel rate: 1 g/s", "vehicle fuel rate: 2 g/s"],
+            ),
+            (
+                0xA4,
+                &[0x03, 0x30, 0x05, 0xDC],
+                &["gear: 3", "gear ratio: 1.5"],
+            ),
+            (0xA4, &[0x02, 0x30, 0x05, 0xDC], &["gear ratio: 1.5"]),
             (0x65, &[0x02, 0x00], &["gear selector: park or neutral"]),
             (0x65, &[0x02, 0x02], &["gear selector: in gear"]),
             (
@@ -427,13 +656,55 @@ mod tests {
         assert_eq!(show(0x67, &[0x00, 0x47, 0x3B]), ["signal 67: 00 47 3B raw"]);
     }
 
+    #[test]
+    fn signals_with_another_scale_stay_raw() {
+        let lambda_and_volts = [0x80, 0x00, 0x80, 0x00];
+        let is_raw = |rescaled: &Rescaled, pid| {
+            let data: &[u8] = match pid {
+                0x0B => &[0x64],
+                0x10 | 0x44 => &[0x80, 0x00],
+                _ => &lambda_and_volts,
+            };
+            decode(pid, data, rescaled)[0].unit == "raw"
+        };
+        let all = [0x0B, 0x10, 0x24, 0x2B, 0x34, 0x3B, 0x44];
+        let raw = |rescaled: &Rescaled| -> Vec<u8> {
+            all.into_iter().filter(|&p| is_raw(rescaled, p)).collect()
+        };
+
+        // Neither of the two that change scales is supported, as on both cars tested.
+        let mut rescaled = Rescaled::default();
+        rescaled.learn(0x40, &[0xFE, 0xD0, 0x0C, 0x01]);
+        assert_eq!(raw(&rescaled), []);
+
+        // Both are, so nothing is certain until they are read.
+        rescaled.learn(0x40, &[0xFE, 0xD3, 0x0C, 0x01]);
+        assert_eq!(raw(&rescaled), all);
+        for (maxima, expected) in [
+            ([0, 0, 0, 0], &[0x10][..]),
+            ([2, 8, 128, 0], &[0x10]),
+            ([4, 0, 0, 0], &[0x10, 0x24, 0x2B, 0x34, 0x3B, 0x44]),
+            ([0, 5, 0, 0], &[0x10, 0x24, 0x2B]),
+            ([0, 0, 64, 0], &[0x10, 0x34, 0x3B]),
+            ([0, 0, 0, 40], &[0x0B, 0x10]),
+        ] {
+            rescaled.learn(0x4F, &maxima);
+            assert_eq!(raw(&rescaled), expected, "{maxima:?}");
+        }
+        rescaled.learn(0x50, &[0, 0, 0, 0]);
+        assert_eq!(raw(&rescaled), [0x0B]);
+        rescaled.learn(0x50, &[100, 0, 0, 0]);
+        assert_eq!(raw(&rescaled), [0x0B, 0x10]);
+        assert_eq!(show_with(&rescaled, 0x0B, &[0x64]), ["signal 0B: 64 raw"]);
+    }
+
     /// A name that two signals share would mix them up in an export.
     #[test]
     fn every_signal_has_its_own_names() {
         let mut names = BTreeSet::new();
         for pid in 0..=0xFF {
             // The length that is decoded to the most readings, with everything in use.
-            let by_length = (1..=7).map(|n| decode(pid, &vec![0x7F; n]));
+            let by_length = (1..=7).map(|n| decode(pid, &vec![0x7F; n], &Rescaled::default()));
             let readings = by_length
                 .max_by_key(|r| (r.len(), r[0].unit != "raw"))
                 .unwrap();

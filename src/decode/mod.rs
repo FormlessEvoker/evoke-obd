@@ -37,10 +37,13 @@ const COUNT: u8 = 0x24;
 ///
 /// A combined reply can only be split by knowing how long each signal is, and cars differ. The
 /// lengths are learned from the single replies at the start of the session, so use a new
-/// decoder for every session.
+/// decoder for every session. The same goes for signals that say how others are scaled: on a car
+/// that has them, what they apply to stays raw until they are read, and after that too if the
+/// scale isn't the usual one.
 #[derive(Debug, Clone, Default)]
 pub struct Decoder {
     lengths: BTreeMap<u8, usize>,
+    rescaled: signals::Rescaled,
 }
 
 /// What a reply holds.
@@ -98,21 +101,31 @@ impl Decoder {
         let payload = read(request, &response, &self.lengths)?;
         // The checks made sure that the payload starts with the mode, and has what follows.
         Ok(match (request.bytes().as_slice(), &payload[1..]) {
+            ([0x01, pid], [_, mask @ ..]) if pid % 0x20 == 0 => {
+                self.rescaled.learn(*pid, mask);
+                Decoded::Other
+            }
             ([0x01 | 0x02 | 0x06, id, ..], _) if id % 0x20 == 0 => Decoded::Other,
             ([0x01, pid], [_, value @ ..]) => {
                 self.lengths.insert(*pid, value.len());
-                Decoded::Live(signals::decode(*pid, value))
+                self.rescaled.learn(*pid, value);
+                Decoded::Live(signals::decode(*pid, value, &self.rescaled))
             }
             ([0x01, pids @ ..], data) => {
                 let signals = split_signals(pids, data, &self.lengths).ok_or(Problem::Mismatch)?;
-                let readings = signals.iter().flat_map(|(pid, v)| signals::decode(*pid, v));
+                for (pid, value) in &signals {
+                    self.rescaled.learn(*pid, value);
+                }
+                let readings = signals.iter();
+                let readings =
+                    readings.flat_map(|(pid, v)| signals::decode(*pid, v, &self.rescaled));
                 Decoded::Live(readings.collect())
             }
             ([0x02, FREEZE_FRAME_CODE, _], [_, _, a, b]) => {
                 Decoded::FreezeFrameCode(Some(Code([*a, *b])).filter(|c| c.0 != [0, 0]))
             }
             ([0x02, pid, _], [_, _, value @ ..]) => {
-                Decoded::FreezeFrame(signals::decode(*pid, value))
+                Decoded::FreezeFrame(signals::decode(*pid, value, &self.rescaled))
             }
             ([0x03], [_, codes @ ..]) => Decoded::StoredCodes(Code::list(codes)),
             ([0x07], [_, codes @ ..]) => Decoded::PendingCodes(Code::list(codes)),
@@ -248,6 +261,29 @@ mod tests {
             readings,
             ["engine speed: 1236.25 rpm", "vehicle speed: 32 km/h"]
         );
+    }
+
+    /// Manifold pressure is read before the signal that may change its scale.
+    #[test]
+    fn waits_for_the_scale_if_the_car_may_change_it() {
+        let mut decoder = Decoder::default();
+        let mut units = |request: &str, reply: &str| -> Vec<&str> {
+            let request = ReadRequest::parse(request).unwrap();
+            match decoder.decode(&request, reply).unwrap() {
+                Decoded::Live(r) | Decoded::FreezeFrame(r) => r.iter().map(|r| r.unit).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let (pressure, reply) = ("010B", "7E8 03 41 0B 64 \r\r");
+        assert_eq!(units(pressure, reply), ["kPa"]);
+        assert!(units("0140", "7E8 06 41 40 00 02 00 00 \r\r").is_empty());
+        assert_eq!(units(pressure, reply), ["raw"]);
+        units("014F", "7E8 06 41 4F 00 00 00 00 \r\r");
+        assert_eq!(units(pressure, reply), ["kPa"]);
+        // Also within one reply, and for the freeze frame.
+        let both = "7E8 10 08 41 0B 64 4F 00 00 \r7E8 21 00 28 00 00 00 00 00 \r\r";
+        assert_eq!(units("010B4F", both), ["raw", "", "", "", ""]);
+        assert_eq!(units("020B00", "7E8 04 42 0B 00 64 \r\r"), ["raw"]);
     }
 
     #[test]

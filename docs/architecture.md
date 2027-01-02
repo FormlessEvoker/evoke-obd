@@ -102,11 +102,31 @@ The requests have changed between versions, so older recordings can't all be rep
 3. **Check and split.** The library checks each reply again. Signal lengths are learned from the
    single replies at the start of each session, as the poller did. (`src/decode/mod.rs`)
 4. **Decode.** A table has the name, unit and formula of each signal. One that isn't in the table,
-   or has an unexpected length, is passed on as raw bytes. (`src/decode/signals.rs`)
+   or has an unexpected length, is passed on as raw bytes. So is one whose scale the car changes
+   with signal `4F` or `50`, or may change, until those are read. (`src/decode/signals.rs`)
 5. **Report.** As a summary, or as a CSV file with a row per reply. Values are never carried over
    to other rows, so those in one row were always read together. (`summary.rs`, `csv.rs`)
 
-To add a signal, add it to the table, with a worked example in the test below it.
+To add a signal, check its formula against the sources below and add it to the table, with a worked
+example in the test below it.
+
+### Sources
+
+The meaning of each signal is defined by SAE J1979, and since 2010 by its digital annex, J1979-DA.
+It has to be bought, and hasn't been used here. The formulas in `src/decode/signals.rs` were checked
+against these free sources instead, in January 2027:
+
+- [OBDb, SAEJ1979](https://github.com/OBDb/SAEJ1979), by the OBDb contributors (CC BY-SA 4.0). The
+  only source for the formulas of `9D` and the gear in `A4`, and for the fuel system states of
+  bank 2.
+- [OBD-II PIDs](https://en.wikipedia.org/wiki/OBD-II_PIDs), by Wikipedia contributors (CC BY-SA 4.0).
+
+That `4F` and `50` change the scale of other signals, and of which ones, is from general knowledge
+of the standard. The sources only say what the two hold.
+
+Use these to check facts, such as a formula or what a code stands for, and write names and
+descriptions in your own words. Don't copy their tables, text or code: this project is under the MIT
+license, and theirs have other conditions.
 
 ## When something goes wrong
 

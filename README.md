@@ -126,7 +126,8 @@ show when the car was driven.
 ## More documentation
 
 - [Raspberry Pi guide](docs/raspberry-pi.md): installing and running the logger
-- [Architecture](docs/architecture.md): how it works inside
+- [Architecture](docs/architecture.md): how it works inside, and the
+  [sources](docs/architecture.md#sources) for decoding
 - [Contributing](CONTRIBUTING.md): building, testing and releasing
 - [Findings](docs/findings.md): what real cars taught us
 - [Roadmap](docs/roadmap.md): what's next, and open questions

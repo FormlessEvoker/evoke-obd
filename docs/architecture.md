@@ -7,13 +7,14 @@ findings are measurements from real cars, in [Findings](findings.md). What comes
 
 ## The parts
 
-The repository is one Cargo workspace with two crates:
+The repository is one Cargo workspace with three crates:
 
 | Part | Where | Job |
 |---|---|---|
-| Library | `src/lib.rs` | Talks to the adapter and car, and checks replies |
+| Library | `src/lib.rs` | Talks to the adapter and car, and checks and decodes replies |
 | `evoke-obd` | `src/main.rs` | Command-line tool, a thin layer over the library |
 | `evoke-obd-logger` | `evoke-obd-logger/` | Keeps polling sessions going and writes the logs |
+| `evoke-obd-report` | `evoke-obd-report/` | Reads the logs, and shows or exports what they hold |
 
 The library knows nothing about log files or the Raspberry Pi. The logger never builds a
 request to the car: it runs the library's poller and stores what that reports.
@@ -30,8 +31,10 @@ Inside the library, each layer uses the ones below it:
       transport              bytes: a serial port, or a recording
 ```
 
-Two modules sit beside these. `transcript` is the text format for recordings, which the
-adapter layer writes and the replay transport reads. `deidentify` cleans such recordings.
+Three modules sit beside these. `transcript` is the text format for recordings, which the
+adapter layer writes and the replay transport reads. `deidentify` cleans such recordings. `decode`
+turns replies into values, and never talks to the car. It checks them with the same code as `poll`,
+in `message`.
 
 ## Terms
 
@@ -90,6 +93,21 @@ whether the car supports that. If no ECU answers, it ends early.
 The requests have changed between versions, so older recordings can't all be replayed through
 `capture`. They still work with `raw --replay` and as test data.
 
+## From a log to values
+
+1. **Read.** `evoke-obd-report` goes through a log line by line. It decodes only samples, and counts
+   everything that went wrong. (`evoke-obd-report/src/log.rs`)
+2. **Correct the dates.** They are worked out from `t_ms` and what the clock said last, so times
+   from before it was set are right too. If it never was, the report says so.
+3. **Check and split.** The library checks each reply again. Signal lengths are learned from the
+   single replies at the start of each session, as the poller did. (`src/decode/mod.rs`)
+4. **Decode.** A table has the name, unit and formula of each signal. One that isn't in the table,
+   or has an unexpected length, is passed on as raw bytes. (`src/decode/signals.rs`)
+5. **Report.** As a summary, or as a CSV file with a row per reply. Values are never carried over
+   to other rows, so those in one row were always read together. (`summary.rs`, `csv.rs`)
+
+To add a signal, add it to the table, with a worked example in the test below it.
+
 ## When something goes wrong
 
 | Problem | What happens |
@@ -107,7 +125,7 @@ The requests have changed between versions, so older recordings can't all be rep
   with no way to express clearing codes. Only the `raw` command bypasses it.
 - **A gap is better than a doubtful reading.** Replies don't say which request they answer, so
   anything uncertain is kept as evidence but never as a sample.
-- **Store raw, decode later.** Logs hold the replies as received, so a mistake in a future
+- **Store raw, decode later.** Logs hold the replies as received, so a mistake in the
   decoder can't damage the data.
 - **Power can go at any moment.** Files are only appended to and never reopened. At worst, the
   last line is incomplete.

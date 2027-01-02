@@ -275,3 +275,21 @@ parked with the engine running. It wrote three logs, about 7 minutes in all.
 
 The cylinder 4 misfire count rose from 78 to 591 over the first two logs, while the engine
 warmed up at idle.
+
+## First drives, and decoding the logs
+
+On 2027-01-01 the logger, version 0.2.0, made three logs in the second vehicle: two drives of about
+3.4 km and about a minute of another. These and the three earlier logs were then decoded.
+
+48. **Polling holds up while driving.** In 45 minutes, at up to 69 km/h: 8260 samples, and no
+    rejected replies, timeouts, late replies or split requests. The time per sample was 44 ms at
+    the median and 55 ms at most. The fast signals were never more than 1.06 s apart.
+49. **Every reply in the six logs can be decoded.** All 7410 combined replies split cleanly with the
+    lengths from the same session's single ones, and no signal of either vehicle is left without a
+    formula.
+50. **The values agree with each other.** The distance worked out from the speed was 3.4 km on both
+    drives, where the car's own counter (`0131`), in whole kilometers, rose by 4 and 3. `0165` said
+    "in gear" in 170 of the 171 replies that came while the car was moving.
+51. **The clock can be wrong by most of a day.** It was 19 h 46 min behind in one log and 1 h 9 min
+    in another, where it was set only after 9 minutes. In the third it was never set, so the date
+    of that log is unknown.

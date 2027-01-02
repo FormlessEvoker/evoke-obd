@@ -14,10 +14,10 @@ serialport = { version = "4.10.1", default-features = false }
 thiserror = "2.0.21"
 
 [workspace]
-members = ["evoke-obd-logger"]
+members = ["evoke-obd-logger", "evoke-obd-report"]
 
 [workspace.package]
-# For both crates and the package. Logs and captures record it, and release tags must match it.
+# For all crates and the package. Logs and captures record it, and release tags must match it.
 version = "0.3.0"
 
 [profile.release]

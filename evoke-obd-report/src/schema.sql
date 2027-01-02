@@ -13,7 +13,7 @@ CREATE TABLE logs (
     id INTEGER PRIMARY KEY,
     -- NULL if the car didn't give its VIN.
     vehicle_id INTEGER REFERENCES vehicles (id),
-    -- As it was last imported. What identifies a log is in its header, see UNIQUE below.
+    -- As it was last imported. What identifies a log is in its header, see the index below.
     file_name TEXT NOT NULL,
     -- Files count up in the order they were created, even if the clock was wrong.
     number INTEGER NOT NULL,
@@ -30,9 +30,12 @@ CREATE TABLE logs (
     timeouts INTEGER NOT NULL,
     dropped INTEGER NOT NULL,
     -- The last line is incomplete, which is normal after a power cut.
-    cut_short INTEGER NOT NULL CHECK (cut_short IN (0, 1)),
-    UNIQUE (noted_start_ms, boot_id, number)
+    cut_short INTEGER NOT NULL CHECK (cut_short IN (0, 1))
 ) STRICT;
+-- What identifies a log. The car is part of it, because two loggers can use the same numbers, and
+-- the boot may be unknown. NULLs would all count as different.
+CREATE UNIQUE INDEX logs_by_origin
+    ON logs (noted_start_ms, boot_id, number, coalesce(vehicle_id, 0));
 CREATE INDEX logs_by_vehicle ON logs (vehicle_id);
 
 CREATE TABLE problems (

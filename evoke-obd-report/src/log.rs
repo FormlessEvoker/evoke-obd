@@ -37,7 +37,7 @@ pub struct Log {
     pub problems: Problems,
 }
 
-/// Where a log comes from, by its header. The number, boot and start together identify it.
+/// Where a log comes from, by its header. All of this together identifies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     /// Files count up in the order they were created, even if the clock was wrong.

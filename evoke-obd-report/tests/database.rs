@@ -202,6 +202,24 @@ fn keeps_cars_apart() {
     assert_eq!(one::<i64>(&db, "SELECT count(*) FROM vehicles"), 2);
 }
 
+/// Files are numbered separately on every Pi, and the boot isn't always known.
+#[test]
+fn logs_of_two_cars_are_never_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cars.db");
+    let mut database = Database::open(&path).unwrap();
+    let vins = [Some(VIN), Some("TESTCAR0000000002"), None];
+    for replaced in [false, true] {
+        for vin in vins {
+            let text = log(1, vin).replace(r#""boot_id":"b""#, r#""boot_id":null"#);
+            let imported = database.import(&parse(&text), "x").unwrap();
+            assert_eq!(imported.replaced, replaced, "{vin:?}");
+        }
+    }
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM logs"), 3);
+}
+
 #[test]
 fn refuses_databases_it_did_not_make() {
     let dir = tempfile::tempdir().unwrap();
@@ -250,5 +268,48 @@ fn the_program_imports_good_logs_and_never_changes_them() {
     for logs in [&[good.as_path()], &[bad.as_path()]] {
         assert!(!import(&good, logs).status.success());
         assert_eq!(fs::read_to_string(&good).unwrap(), text);
+    }
+}
+
+/// SQLite overwrites and deletes these files.
+#[test]
+fn a_log_named_like_a_file_of_the_database_is_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| -> PathBuf { dir.path().join(name) };
+    let text = log(1, Some(VIN));
+    for suffix in ["journal", "wal", "shm"] {
+        let path = file(&format!("cars.db-{suffix}"));
+        fs::write(&path, &text).unwrap();
+        // First without a database, then with one.
+        for _ in 0..2 {
+            let output = import(&file("cars.db"), &[&path]);
+            assert!(!output.status.success(), "{suffix}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{suffix}");
+            fs::remove_file(&path).unwrap();
+            Database::open(&file("cars.db")).unwrap();
+            fs::write(&path, &text).unwrap();
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(file("cars.db")).unwrap();
+    }
+}
+
+/// SQLite follows the link, so its files are next to the real database.
+#[cfg(unix)]
+#[test]
+fn a_linked_database_does_not_harm_logs_either() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| -> PathBuf { dir.path().join(name) };
+    let (link, log_path) = (file("link.db"), file("cars.db-journal"));
+    let text = log(1, Some(VIN));
+    symlink(file("cars.db"), &link).unwrap();
+    // Before the database exists, and after.
+    for _ in 0..2 {
+        fs::write(&log_path, &text).unwrap();
+        assert!(!import(&link, &[&log_path]).status.success());
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), text);
+        fs::remove_file(&log_path).unwrap();
+        Database::open(&file("cars.db")).unwrap();
     }
 }

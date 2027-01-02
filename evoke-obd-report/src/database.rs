@@ -91,16 +91,6 @@ fn add_log(tx: &Transaction, log: &Log, file_name: &str) -> Result<(i64, bool), 
     let origin = &log.origin;
     let boot_id = origin.boot_id.as_deref().unwrap_or("");
     let noted_start = origin.noted_start.as_millisecond();
-    let old: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM logs WHERE noted_start_ms = ?1 AND boot_id = ?2 AND number = ?3",
-            params![noted_start, boot_id, origin.number],
-            |row| row.get(0),
-        )
-        .optional()?;
-    // With everything that belongs to it.
-    tx.execute("DELETE FROM logs WHERE id = ?1", [old])?;
-
     let vehicle: Option<i64> = match &origin.vin {
         Some(vin) => {
             tx.execute("INSERT OR IGNORE INTO vehicles (vin) VALUES (?1)", [vin])?;
@@ -109,6 +99,17 @@ fn add_log(tx: &Transaction, log: &Log, file_name: &str) -> Result<(i64, bool), 
         }
         None => None,
     };
+    let old: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM logs WHERE noted_start_ms = ?1 AND boot_id = ?2 AND number = ?3
+             AND vehicle_id IS ?4",
+            params![noted_start, boot_id, origin.number, vehicle],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // With everything that belongs to it.
+    tx.execute("DELETE FROM logs WHERE id = ?1", [old])?;
+
     let problems = &log.problems;
     tx.execute(
         "INSERT INTO logs (id, vehicle_id, file_name, number, boot_id, noted_start_ms, started_ms,

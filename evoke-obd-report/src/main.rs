@@ -111,6 +111,23 @@ fn open(db: &Path, logs: &[PathBuf]) -> Result<Database> {
     if is_any_of(db, logs) {
         bail!("it is a log, so it can't be the database");
     }
+    // SQLite overwrites and deletes files with these names, next to the file that a link leads to.
+    let real = match db.canonicalize() {
+        Ok(real) => real,
+        Err(_) if db.is_symlink() => bail!("it is a link to a file that can't be found"),
+        Err(_) => db.to_owned(), // Not created yet.
+    };
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut path = real.clone().into_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        if is_any_of(&path, logs) {
+            bail!(
+                "SQLite would overwrite the log {}, so choose another name",
+                path.display()
+            );
+        }
+    }
     Ok(Database::open(db)?)
 }
 

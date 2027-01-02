@@ -83,6 +83,8 @@ scp 'evoke-pi:/var/lib/evoke-obd/*.ldjson' logs/
 Delete nothing from the Pi until the copies have been checked, and leave the file `counter`,
 which numbers the logs.
 
+To see what they hold, use the [report tool](../README.md#read-the-logs).
+
 ## Upgrade, roll back, remove
 
 Install another version's package in the same way. The logger restarts, and the settings and

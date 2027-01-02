@@ -6,20 +6,21 @@ What is planned, and what is still unknown. For how the finished parts work, see
 | Step | Outcome | Status |
 |---|---|---|
 | Capture | Labelled recordings of everything a car offers | Done |
-| Plug-in logger | A Raspberry Pi logs raw replies during a drive | Works while parked; first drives are next |
-| Decoding and trends | Readable values and trouble codes, then analysis of logged drives | |
+| Plug-in logger | A Raspberry Pi logs raw replies during a drive | Works on short drives; regular ones are next |
+| Decoding | Readable values and trouble codes from the logs | Done for what the logger records |
+| Trends | Analysis over many logged drives | |
 | Permanent install | The Pi and adapter stay in the car | Optional |
 | Hold-up power | The Pi rides through cranking and shuts down cleanly | |
 | Upload and home server | Logs are copied and stored automatically | Needs a server |
 
-Decoding doesn't have to wait for the logger's refinements or a permanent install. Hold-up power
+Trends don't have to wait for the logger's refinements or a permanent install. Hold-up power
 mainly matters for a permanent install.
 
 **Why logging came before decoding.** Raw replies can be decoded later, and again if a decoder
 turns out to be wrong. The first vehicle is due for an engine replacement on an unknown date, and
 data from its present engine can't be collected afterwards.
 
-## Next: first drives
+## Next: regular drives
 
 - Log real drives, as described in the [Raspberry Pi guide](raspberry-pi.md#on-a-drive). The
   same regular route is more useful for trends than occasional random ones. Laptops are for
@@ -50,30 +51,24 @@ data from its present engine can't be collected afterwards.
   - A `setup` command finds the adapter, confirms it with `ATI` and writes the file in one step.
     It opens only USB ports that look like an adapter. `check-config` checks edits made by hand.
 
-## Decoding and trends
+## Decoding
 
-Build the decoding layer against the real recordings, in this order:
+`evoke-obd-report` decodes what the logger records: live signals, trouble codes, misfire counts and
+the freeze frame. Still missing:
 
-1. **Framing:** check the `41 <pid>` echo, handle `NO DATA`, and return a list of replies per
-   ECU, attributed by header because the order varies (finding 13). Put multi-frame replies back
-   together by CAN ID and cut them to the length in the first frame (finding 15).
-2. **Live signals**, splitting combined replies by each signal's length, as seen in that car's
-   single replies (findings 23 and 32). If several ECUs answer, prefer the engine ECU
-   (finding 17).
-3. **Trouble codes** from modes 03 and 07 as `P`/`C`/`B`/`U` codes, including the count byte
-   (finding 16), plus the count and check engine light from `0101`. Three or more codes make a
-   multi-frame reply. Say which ECUs answered. If 7E8 is missing, ask 7E0 directly and report
-   "engine ECU not responding" rather than "no codes" (finding 11).
-4. **Misfire counts** per cylinder from mode 06 (findings 20 to 22). Decoding all of mode 06 is
-   left for later: it needs the full unit and scaling table, and many test IDs are specific to
-   the manufacturer.
-5. **Freeze frame** (mode 02): the conditions stored when a code was set.
-6. **VIN and calibration IDs** (mode 09).
+- **Other ECUs.** Only the engine ECU's replies are decoded, as the logger asks no other. Captures
+  hold all of them, attributed by header because the order varies (finding 13). Say which ECUs
+  answered. If 7E8 is missing, report "engine ECU not responding" rather than "no codes"
+  (finding 11).
+- **The rest of mode 06.** It needs the full unit and scaling table, and many test IDs are specific
+  to the manufacturer.
+- **Permanent codes and calibration IDs,** which the logger doesn't ask for.
+- Retire `synthetic_elm327_info.txt`.
 
-Base the tests on the de-identified captures, and retire `synthetic_elm327_info.txt`.
+## Trends
 
-Then import the logs into SQLite, on a laptop at first, decode them and look for trends. Decoded
-values can always be rebuilt from the raw replies.
+Import the decoded logs into SQLite, on a laptop at first, and look for trends. Decoded values can
+always be rebuilt from the raw replies.
 
 - **Compare like with like:** fuel trims at warm idle, time to warm up, voltage while running.
   This removes most of the effect of how the car was driven. Allow for air temperature. Warm-up
@@ -135,8 +130,8 @@ short, broken connections. The server's design is open until one exists.
 
 ## Open questions
 
-- Do polling, combined requests and request times hold up while driving, and on other cars? Parked
-  they do (findings 31, 40 to 42 and 44).
+- Do polling, combined requests and request times hold up on long drives, and on other cars? On
+  short ones they do (findings 31, 40 to 42, 44 and 48).
 - Is echo on again after a real `LV RESET`? The poller relies on it to notice a restart whose
   message was never read. If it isn't, the session ends only after 10 failed requests.
   `examples/poll.rs` can show it, but the adapter didn't restart while cranking (finding 39).

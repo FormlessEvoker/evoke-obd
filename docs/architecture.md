@@ -7,13 +7,14 @@ findings are measurements from real cars, in [Findings](findings.md). What comes
 
 ## The parts
 
-The repository is one Cargo workspace with two crates:
+The repository is one Cargo workspace with three crates:
 
 | Part | Where | Job |
 |---|---|---|
-| Library | `src/lib.rs` | Talks to the adapter and car, and checks replies |
+| Library | `src/lib.rs` | Talks to the adapter and car, and checks and decodes replies |
 | `evoke-obd` | `src/main.rs` | Command-line tool, a thin layer over the library |
 | `evoke-obd-logger` | `evoke-obd-logger/` | Keeps polling sessions going and writes the logs |
+| `evoke-obd-report` | `evoke-obd-report/` | Reads the logs, and shows or exports what they hold |
 
 The library knows nothing about log files or the Raspberry Pi. The logger never builds a
 request to the car: it runs the library's poller and stores what that reports.
@@ -30,8 +31,10 @@ Inside the library, each layer uses the ones below it:
       transport              bytes: a serial port, or a recording
 ```
 
-Two modules sit beside these. `transcript` is the text format for recordings, which the
-adapter layer writes and the replay transport reads. `deidentify` cleans such recordings.
+Three modules sit beside these. `transcript` is the text format for recordings, which the
+adapter layer writes and the replay transport reads. `deidentify` cleans such recordings. `decode`
+turns replies into values, and never talks to the car. It checks them with the same code as `poll`,
+in `message`.
 
 ## Terms
 
@@ -90,6 +93,41 @@ whether the car supports that. If no ECU answers, it ends early.
 The requests have changed between versions, so older recordings can't all be replayed through
 `capture`. They still work with `raw --replay` and as test data.
 
+## From a log to values
+
+1. **Read.** `evoke-obd-report` goes through a log line by line. It decodes only samples, and counts
+   everything that went wrong. (`evoke-obd-report/src/log.rs`)
+2. **Correct the dates.** They are worked out from `t_ms` and what the clock said last, so times
+   from before it was set are right too. If it never was, the report says so.
+3. **Check and split.** The library checks each reply again. Signal lengths are learned from the
+   single replies at the start of each session, as the poller did. (`src/decode/mod.rs`)
+4. **Decode.** A table has the name, unit and formula of each signal. One that isn't in the table,
+   or has an unexpected length, is passed on as raw bytes. So is one whose scale the car changes
+   with signal `4F` or `50`, or may change, until those are read. (`src/decode/signals.rs`)
+5. **Report.** As a summary, or as a CSV file with a row per reply. Values are never carried over
+   to other rows, so those in one row were always read together. (`summary.rs`, `csv.rs`)
+
+To add a signal, check its formula against the sources below and add it to the table, with a worked
+example in the test below it.
+
+### Sources
+
+The meaning of each signal is defined by SAE J1979, and since 2010 by its digital annex, J1979-DA.
+It has to be bought, and hasn't been used here. The formulas in `src/decode/signals.rs` were checked
+against these free sources instead, in January 2027:
+
+- [OBDb, SAEJ1979](https://github.com/OBDb/SAEJ1979), by the OBDb contributors (CC BY-SA 4.0). The
+  only source for the formulas of `9D` and the gear in `A4`, and for the fuel system states of
+  bank 2.
+- [OBD-II PIDs](https://en.wikipedia.org/wiki/OBD-II_PIDs), by Wikipedia contributors (CC BY-SA 4.0).
+
+That `4F` and `50` change the scale of other signals, and of which ones, is from general knowledge
+of the standard. The sources only say what the two hold.
+
+Use these to check facts, such as a formula or what a code stands for, and write names and
+descriptions in your own words. Don't copy their tables, text or code: this project is under the MIT
+license, and theirs have other conditions.
+
 ## When something goes wrong
 
 | Problem | What happens |
@@ -107,7 +145,7 @@ The requests have changed between versions, so older recordings can't all be rep
   with no way to express clearing codes. Only the `raw` command bypasses it.
 - **A gap is better than a doubtful reading.** Replies don't say which request they answer, so
   anything uncertain is kept as evidence but never as a sample.
-- **Store raw, decode later.** Logs hold the replies as received, so a mistake in a future
+- **Store raw, decode later.** Logs hold the replies as received, so a mistake in the
   decoder can't damage the data.
 - **Power can go at any moment.** Files are only appended to and never reopened. At worst, the
   last line is incomplete.

@@ -32,8 +32,16 @@ struct Systemd {
 }
 
 impl Systemd {
-    /// Run the logger in the background, until the test program ends.
     fn start<T: Transport>(
+        open: impl FnMut() -> Result<T, String> + Send + 'static,
+        change: impl FnOnce(&mut Run),
+    ) -> Self {
+        Self::start_with(PollConfig::default(), open, change)
+    }
+
+    /// Run the logger in the background, until the test program ends.
+    fn start_with<T: Transport>(
+        config: PollConfig,
         mut open: impl FnMut() -> Result<T, String> + Send + 'static,
         change: impl FnOnce(&mut Run),
     ) -> Self {
@@ -42,7 +50,6 @@ impl Systemd {
         let socket = UnixDatagram::bind(&path).unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
 
-        let config = PollConfig::default();
         let mut run = Run::start((&config).into());
         change(&mut run);
         let progress = Progress::default();
@@ -126,6 +133,16 @@ impl Transport for Stalling {
 fn signals_during_the_setup() {
     // It takes about 15 seconds.
     Systemd::start(|| Ok(car()), |_| {}).assert_signals_go_on();
+}
+
+#[test]
+fn signals_during_long_waits_between_requests() {
+    // One request every 10 seconds.
+    let config = PollConfig {
+        max_requests_per_second: 0.1,
+        ..PollConfig::default()
+    };
+    Systemd::start_with(config, || Ok(car()), |_| {}).assert_signals_go_on();
 }
 
 #[test]

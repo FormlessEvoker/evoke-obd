@@ -9,8 +9,13 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use evoke_obd::poll::Clock;
 use evoke_obd::transport::Transport;
+
+/// Longest wait without marking progress. Far shorter than systemd's limit.
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether polling has moved on. Clones share it.
 #[derive(Debug, Clone, Default)]
@@ -64,6 +69,34 @@ impl<T: Transport> Transport for Watched<T> {
 
     fn timed_out(&mut self) {
         self.transport.timed_out();
+    }
+}
+
+/// Marks progress while waiting on purpose, which can take longer than systemd does.
+#[derive(Clone)]
+pub struct WatchedClock<C> {
+    clock: C,
+    progress: Progress,
+}
+
+impl<C> WatchedClock<C> {
+    pub fn new(clock: C, progress: Progress) -> Self {
+        Self { clock, progress }
+    }
+}
+
+impl<C: Clock> Clock for WatchedClock<C> {
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    fn sleep(&self, mut duration: Duration) {
+        while !duration.is_zero() {
+            let wait = duration.min(MAX_WAIT);
+            self.clock.sleep(wait);
+            self.progress.mark();
+            duration -= wait;
+        }
     }
 }
 

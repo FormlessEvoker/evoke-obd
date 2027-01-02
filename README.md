@@ -49,16 +49,27 @@ After that, the logger:
 ## Read the logs
 
 [Copy the logs](docs/raspberry-pi.md#copy-the-logs) to your computer, and install the report tool
-with [Rust](https://rustup.rs) 1.88 or later, from a copy of this repository:
+with [Rust](https://rustup.rs) 1.89 or later and a C compiler, from a copy of this repository:
 
 ```sh
 cargo install --locked --path evoke-obd-report
 evoke-obd-report summary logs/*.ldjson   # codes, misfires and the range of every signal
 evoke-obd-report export logs/*.ldjson    # a CSV file next to each log
+evoke-obd-report import logs/*.ldjson --db cars.db   # all of them in one SQLite database
 ```
 
 The CSV has a row per reply and a column per signal. A cell is empty if that reply didn't hold the
 signal. Its times are in UTC, and the summary's are local.
+
+To look at many logs together, import them into a database and open it with any SQLite tool. The view
+`named_readings` is a good start, and [`schema.sql`](evoke-obd-report/src/schema.sql) explains the
+tables. Importing a log again replaces it, so there are no duplicates. The database holds the car's
+VIN, so take care when sharing it.
+
+```sh
+sqlite3 cars.db "SELECT log_number, avg(number) FROM named_readings
+                 WHERE signal = 'coolant temperature' GROUP BY log_id"
+```
 
 Signals without a known formula are shown as raw bytes. The logs themselves are never changed.
 

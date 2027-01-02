@@ -17,7 +17,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
 const VIN: &str = "TESTCAR0000000001";
-const HEADER: &str = r#"{"t_ms":1000,"at":"2026-01-02T03:04:06.000Z","session":1,"type":"header","format":1,"run_started":"2026-01-02T03:04:05.000Z","vin":"TESTCAR0000000001","clock":{"checked_ms":1100,"checked_at":"2026-01-02T03:04:06.100Z","hardware":false,"network":true}}"#;
+const HEADER: &str = r#"{"t_ms":1000,"at":"2026-01-02T03:04:06.000Z","session":1,"type":"header","format":1,"number":1,"run_started":"2026-01-02T03:04:05.000Z","vin":"TESTCAR0000000001","clock":{"checked_ms":1100,"checked_at":"2026-01-02T03:04:06.100Z","hardware":false,"network":true}}"#;
 
 fn sample(t_ms: u64, session: u32, request: &str, reply: &str) -> String {
     let at = "2026-01-02T03:04:05Z".parse::<Timestamp>().unwrap();

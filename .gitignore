@@ -2,6 +2,9 @@
 *.deb
 # Logs identify the car.
 *.ldjson
+*.db
+*.db-*
+*.sqlite*
 /logs/
 captures/*
 !captures/.gitkeep

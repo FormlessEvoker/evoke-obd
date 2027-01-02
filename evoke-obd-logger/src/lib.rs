@@ -6,6 +6,7 @@
 //! - [`run`]: what identifies one run of the logger.
 //! - [`writer`]: writes the log on its own thread, so that a slow disk can't delay polling.
 //! - [`sessions`]: keeps polling sessions going, whatever happens to the adapter or car.
+//! - [`watchdog`]: tells systemd that the logger isn't stuck.
 
 pub mod light;
 pub mod log;
@@ -13,4 +14,5 @@ mod number;
 pub mod record;
 pub mod run;
 pub mod sessions;
+pub mod watchdog;
 pub mod writer;

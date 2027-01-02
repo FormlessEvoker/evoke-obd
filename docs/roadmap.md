@@ -27,15 +27,14 @@ data from its present engine can't be collected afterwards.
   development and short tests while parked, not for drives.
 - Try the status light on the Pi.
 - On the bench: boot with no adapter and look for the double flash, kill the logger and see it
-  restart, and cut the Pi's power repeatedly while it writes. So far a log has survived one
-  power cut (finding 47).
+  restart, pause it with `kill -STOP` and see it restart after a minute, and cut the Pi's power
+  repeatedly while it writes. So far a log has survived one power cut (finding 47).
 - Add a clock module. The Pi 3B has no battery-backed clock and boots offline in the car, and
   trends need dates. The logger needs no change. Prefer a DS3231 board made for a
   non-rechargeable coin cell.
 
 ## Logger refinements
 
-- **Watchdog:** have systemd also restart a logger that freezes without exiting.
 - **Tuning:** adjust the polling intervals to the timings seen on drives.
 - **Slowing down with the car:** poll less often when a request type stays well above its own
   usual response time, then recover gradually. Set the thresholds from logged drives. Response

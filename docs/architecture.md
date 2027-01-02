@@ -137,6 +137,7 @@ license, and theirs have other conditions.
 | 10 failures in a row, or the adapter restarted | The session ends |
 | The session ended, or the adapter is missing | The logger waits 2 to 10 seconds, opens the port again and starts a new session |
 | The log can't be written, or the queue is full | The logger exits with an error, and systemd starts it again |
+| The logger is stuck, in polling or in writing | It stops signalling systemd, which kills it after 60 seconds and starts it again. This can't help if the adapter itself hangs, or the whole Pi |
 | The power is cut | About the last five seconds are lost. The next start begins a new file |
 
 ## Design rules

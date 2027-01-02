@@ -59,6 +59,9 @@ journalctl -u evoke-obd-logger -f
 `polling` means that the car answers, and `logging to` names the log file. It only appears
 once there is data.
 
+`Watchdog timeout` means that the logger was stuck for a minute, and systemd restarted it. If it
+happens repeatedly, replug the adapter, then suspect the SD card.
+
 Without a network, the Pi's clock is wrong after it was off, and so are the dates in the logs.
 Let it join a phone hotspot during the drive, or note the date and start time by hand. If the
 clock is set while logging, the log records by how much, but the file name keeps the old time.

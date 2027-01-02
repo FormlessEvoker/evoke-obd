@@ -1,7 +1,7 @@
 //! Talk to a car over OBD-II through an ELM327-compatible adapter.
 //!
-//! The library finds out what a car offers, asks for it and checks the replies. It doesn't
-//! decode them into values yet: they are returned as the adapter sent them.
+//! The library finds out what a car offers, asks for it and checks the replies. They are
+//! returned as the adapter sent them, and can be turned into values separately, also later.
 //!
 //! # Polling a car
 //!
@@ -63,6 +63,9 @@
 //! - [`support`]: finds out which data each ECU offers, with requests that can only read.
 //! - [`poll`]: asks the engine ECU for its data on a schedule, and checks every reply.
 //!
+//! For replies, from a car or a log:
+//! - [`decode`]: turns them into values, trouble codes and misfire counts.
+//!
 //! For recordings:
 //! - [`transcript`]: the text format, with a reader and a recorder.
 //! - [`capture`]: records everything a car offers, labelled with the car and ignition state.
@@ -77,7 +80,9 @@
 
 pub mod adapter;
 pub mod capture;
+pub mod decode;
 pub mod deidentify;
+mod message;
 pub mod poll;
 pub mod support;
 pub mod transcript;

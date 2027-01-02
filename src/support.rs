@@ -85,6 +85,27 @@ impl ReadRequest {
         Self("0A".into())
     }
 
+    /// A request as written in a log, such as `010C0D`. `None` if it isn't one that the
+    /// functions above could have built.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.as_bytes().chunks(2).map(std::str::from_utf8);
+        let bytes: Vec<u8> = digits
+            .map(|d| u8::from_str_radix(d.ok()?, 16).ok())
+            .collect::<Option<_>>()?;
+        let request = match bytes.as_slice() {
+            [0x01, pids @ ..] => Self::live_data(pids)?,
+            [0x02, id, 0x00] => Self::item(Service::FreezeFrame, *id),
+            [0x03] => Self::stored_codes(),
+            [0x06, id] => Self::item(Service::Monitors, *id),
+            [0x07] => Self::pending_codes(),
+            [0x09, id] => Self::item(Service::VehicleInfo, *id),
+            [0x0A] => Self::permanent_codes(),
+            _ => return None,
+        };
+        // Otherwise it was written in another way, such as in lower case.
+        (request.0 == text).then_some(request)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -384,5 +405,31 @@ mod tests {
             ReadRequest::permanent_codes(),
         ];
         assert_eq!(codes.map(|c| c.0), ["03", "07", "0A"]);
+    }
+
+    #[test]
+    fn reads_back_only_requests_it_can_build() {
+        for text in ["010C", "010C0D", "020C00", "03", "06A5", "07", "0902", "0A"] {
+            assert_eq!(ReadRequest::parse(text).unwrap().as_str(), text);
+        }
+        for text in [
+            "",
+            "0",
+            "01",
+            "04",
+            "0400",
+            "020C",
+            "020C01",
+            "0300",
+            "010c",
+            "10C",
+            "01 0C",
+            "+1+C",
+            "ATZ",
+            "010C0D040B10110F",
+            "é",
+        ] {
+            assert_eq!(ReadRequest::parse(text), None, "{text}");
+        }
     }
 }

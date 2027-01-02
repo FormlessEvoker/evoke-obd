@@ -144,8 +144,8 @@ impl Misfires {
     /// From results of 9 bytes: monitor, test, unit, then value, minimum and maximum.
     fn new(cylinder: u8, results: &[u8]) -> Self {
         let count = |test| {
-            let mut results = results.chunks_exact(9);
-            let result = results.find(|r| r[1] == test && r[2] == COUNT)?;
+            let (results, _) = results.as_chunks::<9>();
+            let result = results.iter().find(|r| r[1] == test && r[2] == COUNT)?;
             Some(u16::from_be_bytes([result[3], result[4]]))
         };
         Self {
@@ -158,7 +158,8 @@ impl Misfires {
 
 impl Code {
     fn list(bytes: &[u8]) -> Vec<Self> {
-        let codes = bytes.chunks_exact(2).map(|c| Self([c[0], c[1]]));
+        let (codes, _) = bytes.as_chunks::<2>();
+        let codes = codes.iter().map(|&c| Self(c));
         // Some ECUs fill up the message with zeros.
         codes.filter(|c| c.0 != [0, 0]).collect()
     }

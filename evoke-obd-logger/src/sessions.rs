@@ -10,6 +10,7 @@ use evoke_obd::adapter::Elm;
 use evoke_obd::poll::{Clock, PollConfig, Poller};
 use evoke_obd::transport::Transport;
 
+use crate::watchdog::Progress;
 use crate::writer::Writer;
 
 /// The wait before trying again. Doubles up to the maximum while nothing works.
@@ -21,15 +22,20 @@ const STOP_CHECK: Duration = Duration::from_millis(200);
 /// Run sessions until `stop` is set or the log can't be written any more. `config` has to be
 /// valid.
 ///
-/// `open` connects to the adapter, or says why it can't.
+/// `open` connects to the adapter, or says why it can't. `progress` is marked between requests
+/// and while waiting to try again.
 pub fn run<T: Transport, C: Clock + Clone>(
     mut open: impl FnMut() -> Result<Elm<T>, String>,
     config: &PollConfig,
     clock: &C,
     writer: &Writer,
     stop: &AtomicBool,
+    progress: &Progress,
 ) {
-    let go_on = || !stop.load(Ordering::Relaxed) && !writer.failed();
+    let go_on = || {
+        progress.mark();
+        !stop.load(Ordering::Relaxed) && !writer.failed()
+    };
     let mut wait = FIRST_WAIT;
     let mut shown = String::new();
     while go_on() {

@@ -12,6 +12,7 @@ use crate::light::Light;
 use crate::log::Log;
 use crate::record::Adapter;
 use crate::run::Now;
+use crate::watchdog::Watchdog;
 
 /// Records that may wait for the disk: a few minutes' worth.
 const QUEUE: usize = 1000;
@@ -40,12 +41,12 @@ pub struct Writer {
 
 impl Writer {
     /// The thread also works the `light`, so that it can't show that data is being saved when
-    /// the thread is stuck or gone.
-    pub fn start(log: Log, light: Option<Light>) -> io::Result<Self> {
+    /// the thread is stuck or gone. The same goes for the `watchdog`.
+    pub fn start(log: Log, light: Option<Light>, watchdog: Option<Watchdog>) -> io::Result<Self> {
         let (queue, messages) = sync_channel(QUEUE);
         let thread = thread::Builder::new()
             .name("writer".into())
-            .spawn(move || write(log, light, &messages))?;
+            .spawn(move || write(log, light, watchdog, &messages))?;
         Ok(Self {
             queue,
             thread,
@@ -105,6 +106,7 @@ impl Writer {
 fn write(
     mut log: Log,
     mut light: Option<Light>,
+    mut watchdog: Option<Watchdog>,
     messages: &Receiver<(Message, Now)>,
 ) -> io::Result<()> {
     let mut path = None;
@@ -128,6 +130,9 @@ fn write(
         }
         if let Some(light) = &mut light {
             light.update(saved, Instant::now());
+        }
+        if let Some(watchdog) = &mut watchdog {
+            watchdog.update();
         }
     }
 }

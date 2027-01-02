@@ -17,6 +17,11 @@ Restart=always
 RestartSec=5
 # Missing or invalid settings. Trying again wouldn't help.
 RestartPreventExitStatus=2
+# The logger signals about once a second. Without a signal for this long it is stuck, and is
+# started again. Leaves room for a slow SD card.
+WatchdogSec=60
+# A stuck logger can't finish properly, and the log is made for sudden power cuts.
+WatchdogSignal=SIGKILL
 
 User=evoke-obd
 # Owns the serial ports.

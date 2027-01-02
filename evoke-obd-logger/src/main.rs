@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use evoke_obd_logger::light::Light;
 use evoke_obd_logger::log::Log;
 use evoke_obd_logger::run::Run;
 use evoke_obd_logger::sessions;
+use evoke_obd_logger::watchdog::{Progress, Watchdog, Watched};
 use evoke_obd_logger::writer::Writer;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -62,14 +64,24 @@ fn main() -> Result<()> {
     let run = Run::start((&config).into());
     let light = open_light(&args.led);
     let log = Log::new(&args.log_dir, run);
-    let writer = Writer::start(log, light).context("starting the writer")?;
+    let progress = Progress::default();
+    let watchdog = open_watchdog(&progress);
+    let writer = Writer::start(log, light, watchdog).context("starting the writer")?;
     let open = || {
         let transport = SerialTransport::open(&args.port, args.baud)
             .map_err(|e| format!("opening {}: {e}", args.port))?;
-        Ok(Elm::new(transport))
+        Ok(Elm::new(Watched::new(transport, progress.clone())))
     };
-    sessions::run(open, &config, &SystemClock, &writer, &stop);
+    sessions::run(open, &config, &SystemClock, &writer, &stop, &progress);
     writer.finish().context("writing the log")
+}
+
+/// `None` unless systemd started the program and wants signals.
+fn open_watchdog(progress: &Progress) -> Option<Watchdog> {
+    let path = env::var_os("NOTIFY_SOCKET")?;
+    Watchdog::new(path.into(), progress.clone())
+        .inspect_err(|e| eprintln!("can't signal systemd, which may restart the logger: {e}"))
+        .ok()
 }
 
 /// Logging works without it, so problems are only mentioned.

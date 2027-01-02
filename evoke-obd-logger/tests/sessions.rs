@@ -13,6 +13,7 @@ use evoke_obd::poll::{Clock, PollConfig};
 use evoke_obd_logger::log::Log;
 use evoke_obd_logger::run::Run;
 use evoke_obd_logger::sessions;
+use evoke_obd_logger::watchdog::Progress;
 use evoke_obd_logger::writer::Writer;
 use serde_json::Value;
 
@@ -54,14 +55,15 @@ fn run(
         stop: Arc::clone(&stop),
     };
     let config = PollConfig::default();
-    let writer = Writer::start(Log::new(dir, Run::start((&config).into())), None).unwrap();
+    let log = Log::new(dir, Run::start((&config).into()));
+    let writer = Writer::start(log, None, None).unwrap();
     let attempts = RefCell::new(Vec::new());
     let open = || {
         let n = attempts.borrow().len();
         attempts.borrow_mut().push(clock.skipped.get());
         Ok(Elm::new(open(n)?).with_timeout(Duration::from_millis(20)))
     };
-    sessions::run(open, &config, &clock, &writer, &stop);
+    sessions::run(open, &config, &clock, &writer, &stop, &Progress::default());
     (attempts.into_inner(), writer.finish())
 }
 

@@ -105,6 +105,28 @@ done
 expect "runs again" active "$(state ActiveState)"
 [ "$(state MainPID)" != "$pid" ] || fail "not restarted"
 
+echo "== Restart when stuck"
+expect "time limit" 1min "$(state WatchdogUSec)"
+limit=/run/systemd/system/$unit.service.d/test.conf
+sudo mkdir -p "$(dirname "$limit")"
+printf '[Service]\nWatchdogSec=5\n' | sudo tee "$limit" > /dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart "$unit"
+pid=$(state MainPID)
+sleep 20 # Several times the limit.
+expect "waiting isn't being stuck" "$pid" "$(state MainPID)"
+sudo kill -STOP "$pid"
+for _ in $(seq 30); do
+    [ "$(state ActiveState)" = active ] && [ "$(state MainPID)" != "$pid" ] && break
+    sleep 1
+done
+expect "runs again" active "$(state ActiveState)"
+[ "$(state MainPID)" != "$pid" ] || fail "not restarted"
+sudo journalctl -u "$unit" --no-pager -o cat | grep -F "Watchdog timeout" || fail "restarted for another reason"
+sudo rm "$limit"
+sudo systemctl daemon-reload
+sudo systemctl restart "$unit"
+
 echo "== Upgrade and rollback"
 sudo -u evoke-obd touch "$logs/000001_test.ldjson"
 sudo cp "$settings" "$work/settings"

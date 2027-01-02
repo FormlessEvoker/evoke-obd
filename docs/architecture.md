@@ -14,7 +14,7 @@ The repository is one Cargo workspace with three crates:
 | Library | `src/lib.rs` | Talks to the adapter and car, and checks and decodes replies |
 | `evoke-obd` | `src/main.rs` | Command-line tool, a thin layer over the library |
 | `evoke-obd-logger` | `evoke-obd-logger/` | Keeps polling sessions going and writes the logs |
-| `evoke-obd-report` | `evoke-obd-report/` | Reads the logs, and shows or exports what they hold |
+| `evoke-obd-report` | `evoke-obd-report/` | Reads the logs, and shows, exports or imports what they hold |
 
 The library knows nothing about log files or the Raspberry Pi. The logger never builds a
 request to the car: it runs the library's poller and stores what that reports.
@@ -106,6 +106,9 @@ The requests have changed between versions, so older recordings can't all be rep
    with signal `4F` or `50`, or may change, until those are read. (`src/decode/signals.rs`)
 5. **Report.** As a summary, or as a CSV file with a row per reply. Values are never carried over
    to other rows, so those in one row were always read together. (`summary.rs`, `csv.rs`)
+6. **Import.** Or into a SQLite database, for many logs together. A log is recognized by its header,
+   not its file name, and replaced as a whole, so importing it again is safe and picks up fixes to
+   the decoder. (`database.rs`, `schema.sql`)
 
 To add a signal, check its formula against the sources below and add it to the table, with a worked
 example in the test below it.
@@ -160,7 +163,11 @@ license, and theirs have other conditions.
 
 - **Files of JSON lines, not SQLite.** SQLite also survives power cuts, but the logger only
   appends, and separate files that never change are easier to copy, upload and recover. SQLite
-  suits analysis later.
+  suits analysis, so the report tool imports logs into it.
+- **The database has no migrations.** Everything in it comes from the logs, so after a change to the
+  tables they are imported again into a new file.
+- **SQLite is the usual C library**, built by Cargo. Versions in Rust weren't ready in January 2027.
+  Only the report tool uses it, so the Pi's package doesn't need a C compiler.
 - **No "unfinished" file names.** Almost every run ends with a power cut, so nearly all files
   would keep such a name.
 - **Files are numbered.** A Pi without a network often has the wrong time, so dates alone can't

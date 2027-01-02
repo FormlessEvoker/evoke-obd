@@ -1,6 +1,6 @@
 # Contributing
 
-You need [Rust](https://rustup.rs) 1.88 or later, and no car or adapter. To find your way around
+You need [Rust](https://rustup.rs) 1.89 or later and a C compiler, but no car or adapter. To find your way around
 the code, start with [Architecture](docs/architecture.md), then run
 `cargo doc --workspace --no-deps --open`.
 
@@ -49,7 +49,8 @@ To build it yourself, on Linux or macOS:
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo install --locked cargo-deb
-cargo build --release --workspace --target aarch64-unknown-linux-musl
+cargo build --release --package evoke-obd --package evoke-obd-logger \
+    --target aarch64-unknown-linux-musl
 cargo deb --no-build --package evoke-obd-logger --target aarch64-unknown-linux-musl
 ```
 

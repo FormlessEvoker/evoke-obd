@@ -30,10 +30,23 @@ pub enum LogError {
 /// A decoded log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Log {
+    pub origin: Origin,
     pub clock: Clock,
     /// In the order they were recorded.
     pub samples: Vec<Sample>,
     pub problems: Problems,
+}
+
+/// Where a log comes from, by its header. The number, boot and start together identify it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// Files count up in the order they were created, even if the clock was wrong.
+    pub number: u32,
+    /// `None` if the car didn't say.
+    pub vin: Option<String>,
+    pub boot_id: Option<String>,
+    /// When the run started, by the clock at that time.
+    pub noted_start: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +88,7 @@ pub struct Problems {
     pub cut_short: bool,
 }
 
-/// What every line has. Other fields, such as the VIN, are ignored.
+/// What every line has. Other fields are ignored.
 #[derive(Deserialize)]
 struct Line {
     t_ms: u64,
@@ -90,6 +103,9 @@ struct Line {
 enum Record {
     Header {
         format: u32,
+        number: u32,
+        vin: Option<String>,
+        boot_id: Option<String>,
         run_started: String,
         clock: ClockCheck,
     },
@@ -134,6 +150,9 @@ impl Log {
         let (_, first) = first.ok_or(LogError::NoHeader)?;
         let Record::Header {
             format,
+            number,
+            vin,
+            boot_id,
             run_started,
             clock,
         } = first.record
@@ -209,6 +228,12 @@ impl Log {
         let correction = started.duration_since(noted_start);
         let moved = correction.as_millis().abs() >= i128::from(CLOCK_CHANGE_MS);
         Ok(Self {
+            origin: Origin {
+                number,
+                vin,
+                boot_id,
+                noted_start,
+            },
             clock: Clock {
                 started,
                 correction: if moved {

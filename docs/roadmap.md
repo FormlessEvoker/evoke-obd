@@ -8,7 +8,7 @@ What is planned, and what is still unknown. For how the finished parts work, see
 | Capture | Labelled recordings of everything a car offers | Done |
 | Plug-in logger | A Raspberry Pi logs raw replies during a drive | Works on short drives; regular ones are next |
 | Decoding | Readable values and trouble codes from the logs | Done for what the logger records |
-| Trends | Analysis over many logged drives | |
+| Trends | Analysis over many logged drives | Logs can be imported into SQLite |
 | Permanent install | The Pi and adapter stay in the car | Optional |
 | Hold-up power | The Pi rides through cranking and shuts down cleanly | |
 | Upload and home server | Logs are copied and stored automatically | Needs a server |
@@ -66,8 +66,7 @@ the freeze frame. Still missing:
 
 ## Trends
 
-Import the decoded logs into SQLite, on a laptop at first, and look for trends. Decoded values can
-always be rebuilt from the raw replies.
+`evoke-obd-report import` puts the decoded logs into a SQLite database. Next, look for trends in it:
 
 - **Compare like with like:** fuel trims at warm idle, time to warm up, voltage while running.
   This removes most of the effect of how the car was driven. Allow for air temperature. Warm-up

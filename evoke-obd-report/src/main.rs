@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use evoke_obd_report::database::Database;
 use evoke_obd_report::log::Log;
 use evoke_obd_report::{csv, summary};
 use jiff::tz::TimeZone;
@@ -37,18 +38,40 @@ enum Command {
         #[arg(short, long)]
         force: bool,
     },
+    /// Put logs into a SQLite database, to compare many of them
+    ///
+    /// Logs that are in it already are replaced, so importing them again is safe. The database
+    /// holds the VIN, to tell cars apart.
+    Import {
+        #[arg(required = true)]
+        logs: Vec<PathBuf>,
+        /// The database. Created if it doesn't exist
+        #[arg(long, value_name = "FILE")]
+        db: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
-    let command = Args::parse().command;
-    let (Command::Summary { logs } | Command::Export { logs, .. }) = &command;
+    match Args::parse().command {
+        Command::Summary { logs } => for_each(&logs, show),
+        Command::Export { logs, dir, force } => {
+            for_each(&logs, |log| export(log, &logs, dir.as_deref(), force))
+        }
+        Command::Import { logs, db } => match open(&db, &logs) {
+            Ok(mut database) => for_each(&logs, |log| import(log, &mut database)),
+            Err(e) => {
+                eprintln!("{}: {e:#}", db.display());
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// One bad log doesn't keep the others from being used.
+fn for_each(logs: &[PathBuf], mut action: impl FnMut(&Path) -> Result<()>) -> ExitCode {
     let mut code = ExitCode::SUCCESS;
-    // One bad log shouldn't keep the others from being used.
     for log in logs {
-        let result = match &command {
-            Command::Summary { .. } => show(log),
-            Command::Export { dir, force, .. } => export(log, logs, dir.as_deref(), *force),
-        };
+        let result = action(log);
         if let Err(e) = result {
             eprintln!("{}: {e:#}", log.display());
             code = ExitCode::FAILURE;
@@ -80,13 +103,37 @@ fn export(path: &Path, logs: &[PathBuf], dir: Option<&Path>, force: bool) -> Res
             _ => e.into(),
         })
         .with_context(|| format!("writing {}", target.display()))?;
+    warn_about_clock(path, &log);
+    print(&format!("{}\n", target.display()))
+}
+
+fn open(db: &Path, logs: &[PathBuf]) -> Result<Database> {
+    if is_any_of(db, logs) {
+        bail!("it is a log, so it can't be the database");
+    }
+    Ok(Database::open(db)?)
+}
+
+fn import(path: &Path, database: &mut Database) -> Result<()> {
+    let log = Log::read(path)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let imported = database.import(&log, &name)?;
+    warn_about_clock(path, &log);
+    let note = if imported.replaced {
+        ", replacing an earlier import"
+    } else {
+        ""
+    };
+    print(&format!("{name}: {} readings{note}\n", imported.readings))
+}
+
+fn warn_about_clock(path: &Path, log: &Log) {
     if !log.clock.is_set {
         eprintln!(
             "{}: the clock was never set, so the dates may be wrong",
             path.display()
         );
     }
-    print(&format!("{}\n", target.display()))
 }
 
 /// Whether `path` leads to one of `logs`, also through a link or with another spelling.
